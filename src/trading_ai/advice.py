@@ -12,12 +12,14 @@ import pandas as pd
 from trading_ai.bitvavo import BitvavoClient
 from trading_ai.event_filter import build_event_risk_snapshot
 from trading_ai.microstructure import compute_order_book_features, compute_trade_flow_features
-from trading_ai.models import DeepShortModel, MLShortModel, build_sequences
+from trading_ai.models import DeepShortModel, DeepTemporalCNNModel, MLShortModel, TreeShortModel, build_sequences
 from trading_ai.multi_timeframe import (
     build_multi_timeframe_features,
     load_candle_frames,
     parse_aux_intervals,
 )
+from trading_ai.regime import predict_regime
+from trading_ai.returns import build_return_feature_row, predict_return_distribution
 
 try:
     import joblib
@@ -36,6 +38,8 @@ class AdviceResult:
     short_threshold: float
     long_threshold: float
     regime: str
+    regime_source: str
+    regime_confidence: float
     model_regime_used: str
     regime_risk_multiplier: float
     action: str
@@ -54,8 +58,14 @@ class AdviceResult:
     short_borrow_cost_rate: float
     min_net_edge: float
     expected_gross_return_short: float
+    expected_gross_return_short_q10: float
+    expected_gross_return_short_q50: float
+    expected_gross_return_short_q90: float
     expected_net_return_short: float
     expected_gross_return_long: float
+    expected_gross_return_long_q10: float
+    expected_gross_return_long_q50: float
+    expected_gross_return_long_q90: float
     expected_net_return_long: float
     expected_net_return_selected: float
     expected_net_return_short_h1: float
@@ -69,6 +79,7 @@ class AdviceResult:
     probability_gap: float
     uncertainty_score: float
     uncertainty_blocked: bool
+    tail_risk_blocked: bool
     max_uncertainty: float
     min_direction_separation: float
     meta_filter_enabled: bool
@@ -315,32 +326,64 @@ def _load_models(model_dir: Path) -> Tuple[Dict, Dict[str, object]]:
     if not short_ml.exists() or not short_deep.exists():
         short_ml = model_dir / "ml_model.joblib"
         short_deep = model_dir / "deep_model.pt"
-
     if not short_ml.exists() or not short_deep.exists():
         raise FileNotFoundError("Missing short model artifacts")
 
+    short_tree_name = model_files.get("short_tree")
+    short_tree = model_dir / str(short_tree_name) if short_tree_name else None
+    if short_tree is not None and not short_tree.exists():
+        short_tree = None
+
+    short_tcn_name = model_files.get("short_tcn")
+    short_tcn = model_dir / str(short_tcn_name) if short_tcn_name else None
+    if short_tcn is not None and not short_tcn.exists():
+        short_tcn = None
+
     long_ml = model_dir / (model_files.get("long_ml") or "long_ml_model.joblib")
+    long_tree_name = model_files.get("long_tree")
+    long_tree = model_dir / str(long_tree_name) if long_tree_name else None
     long_deep = model_dir / (model_files.get("long_deep") or "long_deep_model.pt")
+    long_tcn_name = model_files.get("long_tcn")
+    long_tcn = model_dir / str(long_tcn_name) if long_tcn_name else None
     long_available = long_ml.exists() and long_deep.exists()
+    if long_tree is not None and not long_tree.exists():
+        long_tree = None
+    if long_tcn is not None and not long_tcn.exists():
+        long_tcn = None
 
     meta_file = model_files.get("meta_filter")
+    regime_classifier_cfg = config.get("regime_classifier", {}) if isinstance(config.get("regime_classifier"), dict) else {}
+    regime_classifier_file = model_files.get("regime_classifier") or regime_classifier_cfg.get("model_file")
+    return_short_file = model_files.get("return_model_short")
+    return_long_file = model_files.get("return_model_long")
 
     models: Dict[str, object] = {
         "short_ml": MLShortModel.load(str(short_ml)),
+        "short_tree": TreeShortModel.load(str(short_tree)) if short_tree is not None else None,
         "short_deep": DeepShortModel.load(str(short_deep)),
+        "short_tcn": DeepTemporalCNNModel.load(str(short_tcn)) if short_tcn is not None else None,
         "short_calibrator": _load_calibrator(model_dir, model_files.get("short_calibrator")),
         "long_available": long_available,
         "long_ml": None,
+        "long_tree": None,
         "long_deep": None,
+        "long_tcn": None,
         "long_calibrator": None,
         "meta_filter": _load_joblib_artifact(model_dir / str(meta_file)) if meta_file else None,
+        "regime_classifier": (
+            _load_joblib_artifact(model_dir / str(regime_classifier_file)) if regime_classifier_file else None
+        ),
+        "return_model_short": _load_joblib_artifact(model_dir / str(return_short_file)) if return_short_file else None,
+        "return_model_long": _load_joblib_artifact(model_dir / str(return_long_file)) if return_long_file else None,
         "regime_models": {},
         "regime_router_enabled": False,
     }
 
     if long_available:
         models["long_ml"] = MLShortModel.load(str(long_ml))
+        models["long_tree"] = TreeShortModel.load(str(long_tree)) if long_tree is not None else None
         models["long_deep"] = DeepShortModel.load(str(long_deep))
+        models["long_tcn"] = DeepTemporalCNNModel.load(str(long_tcn)) if long_tcn is not None else None
         models["long_calibrator"] = _load_calibrator(model_dir, model_files.get("long_calibrator"))
 
     regime_router_cfg = config.get("regime_router", {}) if isinstance(config.get("regime_router"), dict) else {}
@@ -352,26 +395,38 @@ def _load_models(model_dir: Path) -> Tuple[Dict, Dict[str, object]]:
             continue
         files = rcfg.get("model_files", {}) if isinstance(rcfg.get("model_files"), dict) else {}
         short_ml_name = files.get("short_ml")
+        short_tree_name = files.get("short_tree")
         short_deep_name = files.get("short_deep")
+        short_tcn_name = files.get("short_tcn")
         long_ml_name = files.get("long_ml")
+        long_tree_name = files.get("long_tree")
         long_deep_name = files.get("long_deep")
+        long_tcn_name = files.get("long_tcn")
         if not short_ml_name or not short_deep_name or not long_ml_name or not long_deep_name:
             continue
 
         short_ml_path = model_dir / str(short_ml_name)
+        short_tree_path = model_dir / str(short_tree_name) if short_tree_name else None
         short_deep_path = model_dir / str(short_deep_name)
+        short_tcn_path = model_dir / str(short_tcn_name) if short_tcn_name else None
         long_ml_path = model_dir / str(long_ml_name)
+        long_tree_path = model_dir / str(long_tree_name) if long_tree_name else None
         long_deep_path = model_dir / str(long_deep_name)
+        long_tcn_path = model_dir / str(long_tcn_name) if long_tcn_name else None
         if not (short_ml_path.exists() and short_deep_path.exists() and long_ml_path.exists() and long_deep_path.exists()):
             continue
 
         try:
             regime_models[str(regime_name)] = {
                 "short_ml": MLShortModel.load(str(short_ml_path)),
+                "short_tree": TreeShortModel.load(str(short_tree_path)) if short_tree_path is not None and short_tree_path.exists() else None,
                 "short_deep": DeepShortModel.load(str(short_deep_path)),
+                "short_tcn": DeepTemporalCNNModel.load(str(short_tcn_path)) if short_tcn_path is not None and short_tcn_path.exists() else None,
                 "short_calibrator": _load_calibrator(model_dir, files.get("short_calibrator")),
                 "long_ml": MLShortModel.load(str(long_ml_path)),
+                "long_tree": TreeShortModel.load(str(long_tree_path)) if long_tree_path is not None and long_tree_path.exists() else None,
                 "long_deep": DeepShortModel.load(str(long_deep_path)),
+                "long_tcn": DeepTemporalCNNModel.load(str(long_tcn_path)) if long_tcn_path is not None and long_tcn_path.exists() else None,
                 "long_calibrator": _load_calibrator(model_dir, files.get("long_calibrator")),
                 "short_cfg": rcfg.get("short", {}) if isinstance(rcfg.get("short"), dict) else {},
                 "long_cfg": rcfg.get("long", {}) if isinstance(rcfg.get("long"), dict) else {},
@@ -399,33 +454,62 @@ def _predict_direction_last(
     seq_rows: np.ndarray,
     last_row: int,
     ml_model: MLShortModel,
+    tree_model: Optional[TreeShortModel],
     deep_model: DeepShortModel,
+    tcn_model: Optional[DeepTemporalCNNModel],
     w_dl: float,
     w_ml: float,
     calibrator,
     mc_samples: int,
 ) -> Dict[str, float]:
-    p_ml_all = ml_model.predict_proba(x)
-    p_dl_seq = deep_model.predict_proba(seq_x)
-    dl_by_row = {int(r): float(p) for r, p in zip(seq_rows, p_dl_seq)}
-    if last_row not in dl_by_row:
+    p_ml_lr_all = ml_model.predict_proba(x)
+    if tree_model is not None:
+        p_ml_tree_all = tree_model.predict_proba(x)
+        p_ml_all = 0.5 * (p_ml_lr_all + p_ml_tree_all)
+    else:
+        p_ml_tree_all = p_ml_lr_all
+        p_ml_all = p_ml_lr_all
+
+    p_dl_lstm_seq = deep_model.predict_proba(seq_x)
+    dl_lstm_by_row = {int(r): float(p) for r, p in zip(seq_rows, p_dl_lstm_seq)}
+    if tcn_model is not None:
+        p_dl_tcn_seq = tcn_model.predict_proba(seq_x)
+        dl_tcn_by_row = {int(r): float(p) for r, p in zip(seq_rows, p_dl_tcn_seq)}
+    else:
+        dl_tcn_by_row = {}
+    if last_row not in dl_lstm_by_row:
         raise RuntimeError("No deep prediction for latest row")
 
     if mc_samples > 0:
-        _, p_dl_mc_std = deep_model.predict_proba_mc(seq_x, n_samples=mc_samples)
-        dl_mc_std_by_row = {int(r): float(s) for r, s in zip(seq_rows, p_dl_mc_std)}
-        mc_std = float(dl_mc_std_by_row.get(last_row, 0.0))
+        _, p_lstm_mc_std = deep_model.predict_proba_mc(seq_x, n_samples=mc_samples)
+        lstm_mc_std_by_row = {int(r): float(s) for r, s in zip(seq_rows, p_lstm_mc_std)}
+        if tcn_model is not None:
+            _, p_tcn_mc_std = tcn_model.predict_proba_mc(seq_x, n_samples=mc_samples)
+            tcn_mc_std_by_row = {int(r): float(s) for r, s in zip(seq_rows, p_tcn_mc_std)}
+            mc_std = 0.5 * (
+                float(lstm_mc_std_by_row.get(last_row, 0.0)) + float(tcn_mc_std_by_row.get(last_row, 0.0))
+            )
+        else:
+            mc_std = float(lstm_mc_std_by_row.get(last_row, 0.0))
     else:
         mc_std = 0.0
 
+    p_ml_lr = float(p_ml_lr_all[last_row])
+    p_ml_tree = float(p_ml_tree_all[last_row])
     p_ml = float(p_ml_all[last_row])
-    p_dl = float(dl_by_row[last_row])
+    p_dl_lstm = float(dl_lstm_by_row[last_row])
+    p_dl_tcn = float(dl_tcn_by_row.get(last_row, p_dl_lstm))
+    p_dl = 0.5 * (p_dl_lstm + p_dl_tcn) if tcn_model is not None else p_dl_lstm
     p_raw = float(w_dl * p_dl + w_ml * p_ml)
     p_cal = float(_apply_calibrator(calibrator, np.asarray([p_raw], dtype=float))[0])
 
     return {
         "p_ml": p_ml,
         "p_dl": p_dl,
+        "p_ml_lr": p_ml_lr,
+        "p_ml_tree": p_ml_tree,
+        "p_dl_lstm": p_dl_lstm,
+        "p_dl_tcn": p_dl_tcn,
         "p_raw": p_raw,
         "p_cal": p_cal,
         "mc_std": mc_std,
@@ -464,10 +548,14 @@ def _predict_latest_probabilities(
 
     if regime_bundle:
         short_ml_model = regime_bundle["short_ml"]
+        short_tree_model = regime_bundle.get("short_tree")
         short_deep_model = regime_bundle["short_deep"]
+        short_tcn_model = regime_bundle.get("short_tcn")
         short_calibrator = regime_bundle.get("short_calibrator")
         long_ml_model = regime_bundle["long_ml"]
+        long_tree_model = regime_bundle.get("long_tree")
         long_deep_model = regime_bundle["long_deep"]
+        long_tcn_model = regime_bundle.get("long_tcn")
         long_calibrator = regime_bundle.get("long_calibrator")
         short_cfg = regime_bundle.get("short_cfg", {})
         long_cfg = regime_bundle.get("long_cfg", {})
@@ -482,10 +570,14 @@ def _predict_latest_probabilities(
         model_regime_used = str(active_regime)
     else:
         short_ml_model = models["short_ml"]
+        short_tree_model = models.get("short_tree")
         short_deep_model = models["short_deep"]
+        short_tcn_model = models.get("short_tcn")
         short_calibrator = models.get("short_calibrator")
         long_ml_model = models.get("long_ml")
+        long_tree_model = models.get("long_tree")
         long_deep_model = models.get("long_deep")
+        long_tcn_model = models.get("long_tcn")
         long_calibrator = models.get("long_calibrator")
         short_w_dl, short_w_ml = _direction_weights(config, "short")
         long_w_dl, long_w_ml = _direction_weights(config, "long")
@@ -497,7 +589,9 @@ def _predict_latest_probabilities(
         seq_rows=seq_rows,
         last_row=last_row,
         ml_model=short_ml_model,
+        tree_model=short_tree_model,
         deep_model=short_deep_model,
+        tcn_model=short_tcn_model,
         w_dl=short_w_dl,
         w_ml=short_w_ml,
         calibrator=short_calibrator,
@@ -512,7 +606,9 @@ def _predict_latest_probabilities(
             seq_rows=seq_rows,
             last_row=last_row,
             ml_model=long_ml_model,
+            tree_model=long_tree_model,
             deep_model=long_deep_model,
+            tcn_model=long_tcn_model,
             w_dl=long_w_dl,
             w_ml=long_w_ml,
             calibrator=long_calibrator,
@@ -522,6 +618,10 @@ def _predict_latest_probabilities(
         l = {
             "p_ml": float(np.clip(1.0 - s["p_ml"], 0.0, 1.0)),
             "p_dl": float(np.clip(1.0 - s["p_dl"], 0.0, 1.0)),
+            "p_ml_lr": float(np.clip(1.0 - s["p_ml_lr"], 0.0, 1.0)),
+            "p_ml_tree": float(np.clip(1.0 - s["p_ml_tree"], 0.0, 1.0)),
+            "p_dl_lstm": float(np.clip(1.0 - s["p_dl_lstm"], 0.0, 1.0)),
+            "p_dl_tcn": float(np.clip(1.0 - s["p_dl_tcn"], 0.0, 1.0)),
             "p_raw": float(np.clip(1.0 - s["p_raw"], 0.0, 1.0)),
             "p_cal": float(np.clip(1.0 - s["p_cal"], 0.0, 1.0)),
             "mc_std": float(s["mc_std"]),
@@ -535,8 +635,16 @@ def _predict_latest_probabilities(
         "p_long": float(np.clip(l["p_cal"], 0.0, 1.0)),
         "p_short_ml": float(np.clip(s["p_ml"], 0.0, 1.0)),
         "p_short_dl": float(np.clip(s["p_dl"], 0.0, 1.0)),
+        "p_short_ml_lr": float(np.clip(s["p_ml_lr"], 0.0, 1.0)),
+        "p_short_ml_tree": float(np.clip(s["p_ml_tree"], 0.0, 1.0)),
+        "p_short_dl_lstm": float(np.clip(s["p_dl_lstm"], 0.0, 1.0)),
+        "p_short_dl_tcn": float(np.clip(s["p_dl_tcn"], 0.0, 1.0)),
         "p_long_ml": float(np.clip(l["p_ml"], 0.0, 1.0)),
         "p_long_dl": float(np.clip(l["p_dl"], 0.0, 1.0)),
+        "p_long_ml_lr": float(np.clip(l["p_ml_lr"], 0.0, 1.0)),
+        "p_long_ml_tree": float(np.clip(l["p_ml_tree"], 0.0, 1.0)),
+        "p_long_dl_lstm": float(np.clip(l["p_dl_lstm"], 0.0, 1.0)),
+        "p_long_dl_tcn": float(np.clip(l["p_dl_tcn"], 0.0, 1.0)),
         "p_short_mc_std": float(max(0.0, s["mc_std"])),
         "p_long_mc_std": float(max(0.0, l["mc_std"])),
         "long_available": long_available,
@@ -598,7 +706,7 @@ def _estimate_expected_forward_return(
     return float(np.clip(exp_ret, -0.2, 0.2))
 
 
-def _detect_regime(candles: pd.DataFrame, vol_window: int, trend_window: int) -> Tuple[str, float]:
+def _detect_regime_heuristic(candles: pd.DataFrame, vol_window: int, trend_window: int) -> Tuple[str, float]:
     if len(candles) < max(vol_window + 5, trend_window + 5):
         return "range", 1.0
 
@@ -620,6 +728,34 @@ def _detect_regime(candles: pd.DataFrame, vol_window: int, trend_window: int) ->
     if trend_strength < -0.004:
         return "trend_down", 1.1
     return "range", 0.9
+
+
+def _detect_regime(
+    candles: pd.DataFrame,
+    *,
+    vol_window: int,
+    trend_window: int,
+    regime_model=None,
+    feature_row: Optional[Dict[str, float]] = None,
+    feature_cols: Optional[List[str]] = None,
+) -> Tuple[str, float, str, float]:
+    heuristic_regime, heuristic_mult = _detect_regime_heuristic(candles, vol_window, trend_window)
+
+    if regime_model is None or feature_row is None or not feature_cols:
+        return heuristic_regime, heuristic_mult, "heuristic", 0.0
+
+    try:
+        pred_regime, pred_conf = predict_regime(
+            model=regime_model,
+            feature_row=feature_row,
+            feature_cols=feature_cols,
+        )
+    except Exception:
+        return heuristic_regime, heuristic_mult, "heuristic", 0.0
+
+    if pred_regime in {"trend_up", "trend_down", "high_vol", "range"} and pred_conf >= 0.40:
+        return pred_regime, heuristic_mult, "learned", float(pred_conf)
+    return heuristic_regime, heuristic_mult, "heuristic", float(pred_conf)
 
 
 def _adjust_thresholds_by_regime(short_thr: float, long_thr: float, regime: str) -> Tuple[float, float, float]:
@@ -869,18 +1005,32 @@ def build_advice(args: argparse.Namespace) -> AdviceResult:
     config, models = _load_models(model_dir)
 
     candles, feat_df, _ = _load_feature_source(args, config)
-    regime, regime_risk_multiplier = _detect_regime(
-        candles,
-        vol_window=int(getattr(args, "regime_vol_window", 48)),
-        trend_window=int(getattr(args, "regime_trend_window", 96)),
-    )
-    active_regime = regime if bool(models.get("regime_router_enabled", False)) else None
-    latest = _predict_latest_probabilities(
+    base_latest = _predict_latest_probabilities(
         feat_df,
         config,
         models,
         mc_samples=mc_samples,
-        active_regime=active_regime,
+        active_regime=None,
+    )
+    regime, regime_risk_multiplier, regime_source, regime_confidence = _detect_regime(
+        candles,
+        regime_model=models.get("regime_classifier"),
+        feature_row=base_latest.get("latest_features", {}),
+        feature_cols=config.get("feature_cols", []),
+        vol_window=int(getattr(args, "regime_vol_window", 48)),
+        trend_window=int(getattr(args, "regime_trend_window", 96)),
+    )
+    active_regime = regime if bool(models.get("regime_router_enabled", False)) else None
+    latest = (
+        _predict_latest_probabilities(
+            feat_df,
+            config,
+            models,
+            mc_samples=mc_samples,
+            active_regime=active_regime,
+        )
+        if active_regime
+        else base_latest
     )
 
     regime_router_cfg = config.get("regime_router", {}) if isinstance(config.get("regime_router"), dict) else {}
@@ -972,6 +1122,41 @@ def build_advice(args: argparse.Namespace) -> AdviceResult:
     multipliers = [int(v) for v in config.get("multi_horizon_multipliers", [1])]
     multipliers = sorted(set([m for m in multipliers if m > 0])) or [1]
 
+    short_return_feature = build_return_feature_row(
+        p_short=p_short,
+        p_long=p_long,
+        p_ml_short=float(latest["p_short_ml"]),
+        p_dl_short=float(latest["p_short_dl"]),
+        p_ml_long=float(latest["p_long_ml"]),
+        p_dl_long=float(latest["p_long_dl"]),
+        short_threshold=float(short_threshold),
+        long_threshold=float(long_threshold),
+        action="short",
+    )
+    long_return_feature = build_return_feature_row(
+        p_short=p_short,
+        p_long=p_long,
+        p_ml_short=float(latest["p_short_ml"]),
+        p_dl_short=float(latest["p_short_dl"]),
+        p_ml_long=float(latest["p_long_ml"]),
+        p_dl_long=float(latest["p_long_dl"]),
+        short_threshold=float(short_threshold),
+        long_threshold=float(long_threshold),
+        action="long",
+    )
+    short_return_dist = {"mean": 0.0, "q10": 0.0, "q50": 0.0, "q90": 0.0}
+    long_return_dist = {"mean": 0.0, "q10": 0.0, "q50": 0.0, "q90": 0.0}
+    if models.get("return_model_short") is not None:
+        try:
+            short_return_dist = predict_return_distribution(models["return_model_short"], short_return_feature)
+        except Exception:
+            short_return_dist = {"mean": 0.0, "q10": 0.0, "q50": 0.0, "q90": 0.0}
+    if models.get("return_model_long") is not None:
+        try:
+            long_return_dist = predict_return_distribution(models["return_model_long"], long_return_feature)
+        except Exception:
+            long_return_dist = {"mean": 0.0, "q10": 0.0, "q50": 0.0, "q90": 0.0}
+
     exp_fwd_short: Dict[int, float] = {}
     exp_fwd_long: Dict[int, float] = {}
     for m in multipliers:
@@ -992,8 +1177,28 @@ def build_advice(args: argparse.Namespace) -> AdviceResult:
     round_trip_cost = 2.0 * (fee_rate + slippage_rate)
     short_borrow_cost = borrow_rate_per_bar * expected_hold_bars
 
-    exp_gross_short = -exp_fwd_short.get(1, 0.0)
-    exp_gross_long = exp_fwd_long.get(1, 0.0)
+    if models.get("return_model_short") is not None:
+        exp_gross_short = float(short_return_dist.get("mean", 0.0))
+        exp_gross_short_q10 = float(short_return_dist.get("q10", exp_gross_short))
+        exp_gross_short_q50 = float(short_return_dist.get("q50", exp_gross_short))
+        exp_gross_short_q90 = float(short_return_dist.get("q90", exp_gross_short))
+    else:
+        exp_gross_short = -exp_fwd_short.get(1, 0.0)
+        exp_gross_short_q10 = exp_gross_short
+        exp_gross_short_q50 = exp_gross_short
+        exp_gross_short_q90 = exp_gross_short
+
+    if models.get("return_model_long") is not None:
+        exp_gross_long = float(long_return_dist.get("mean", 0.0))
+        exp_gross_long_q10 = float(long_return_dist.get("q10", exp_gross_long))
+        exp_gross_long_q50 = float(long_return_dist.get("q50", exp_gross_long))
+        exp_gross_long_q90 = float(long_return_dist.get("q90", exp_gross_long))
+    else:
+        exp_gross_long = exp_fwd_long.get(1, 0.0)
+        exp_gross_long_q10 = exp_gross_long
+        exp_gross_long_q50 = exp_gross_long
+        exp_gross_long_q90 = exp_gross_long
+
     exp_net_short = exp_gross_short - round_trip_cost - short_borrow_cost
     exp_net_long = exp_gross_long - round_trip_cost
 
@@ -1010,6 +1215,22 @@ def build_advice(args: argparse.Namespace) -> AdviceResult:
         min_net_edge=effective_min_edge,
         edge_scale_at=edge_scale_at,
     )
+
+    exp_net_short_q10 = exp_gross_short_q10 - round_trip_cost - short_borrow_cost
+    exp_net_long_q10 = exp_gross_long_q10 - round_trip_cost
+    tail_risk_blocked = False
+    if action == "short" and exp_net_short_q10 < -effective_min_edge:
+        action = "hold"
+        confidence = 0.0
+        exp_net_selected = 0.0
+        tail_risk_blocked = True
+        reason = "trade blocked by short tail-risk filter (q10 too negative)"
+    elif action == "long" and exp_net_long_q10 < -effective_min_edge:
+        action = "hold"
+        confidence = 0.0
+        exp_net_selected = 0.0
+        tail_risk_blocked = True
+        reason = "trade blocked by long tail-risk filter (q10 too negative)"
 
     short_disagreement, long_disagreement, uncertainty_score, prob_gap = _uncertainty(
         p_short=p_short,
@@ -1176,11 +1397,11 @@ def build_advice(args: argparse.Namespace) -> AdviceResult:
         order_action = "sell"
 
     if action == "long":
-        estimated_horizon_return = exp_fwd_long.get(1, 0.0)
+        estimated_horizon_return = exp_gross_long
     elif action == "short":
-        estimated_horizon_return = -exp_fwd_short.get(1, 0.0)
+        estimated_horizon_return = -exp_gross_short
     else:
-        estimated_horizon_return = 0.5 * (exp_fwd_long.get(1, 0.0) - exp_fwd_short.get(1, 0.0))
+        estimated_horizon_return = 0.5 * (exp_gross_long - exp_gross_short)
 
     exp_price = float(latest["close"]) * (1.0 + estimated_horizon_return)
     orderbook_spread_rate = float(micro.get("orderbook_spread_rate", np.nan))
@@ -1197,6 +1418,8 @@ def build_advice(args: argparse.Namespace) -> AdviceResult:
         short_threshold=float(short_threshold),
         long_threshold=float(long_threshold),
         regime=regime,
+        regime_source=str(regime_source),
+        regime_confidence=float(regime_confidence),
         model_regime_used=str(latest.get("model_regime_used", "base")),
         regime_risk_multiplier=float(regime_risk_multiplier),
         action=action,
@@ -1215,12 +1438,18 @@ def build_advice(args: argparse.Namespace) -> AdviceResult:
         short_borrow_cost_rate=float(short_borrow_cost),
         min_net_edge=float(effective_min_edge),
         expected_gross_return_short=float(exp_gross_short),
+        expected_gross_return_short_q10=float(exp_gross_short_q10),
+        expected_gross_return_short_q50=float(exp_gross_short_q50),
+        expected_gross_return_short_q90=float(exp_gross_short_q90),
         expected_net_return_short=float(exp_net_short),
         expected_gross_return_long=float(exp_gross_long),
+        expected_gross_return_long_q10=float(exp_gross_long_q10),
+        expected_gross_return_long_q50=float(exp_gross_long_q50),
+        expected_gross_return_long_q90=float(exp_gross_long_q90),
         expected_net_return_long=float(exp_net_long),
         expected_net_return_selected=float(exp_net_selected),
-        expected_net_return_short_h1=float((-exp_fwd_short.get(1, 0.0)) - round_trip_cost - short_borrow_cost),
-        expected_net_return_long_h1=float((exp_fwd_long.get(1, 0.0)) - round_trip_cost),
+        expected_net_return_short_h1=float(exp_net_short),
+        expected_net_return_long_h1=float(exp_net_long),
         horizon_alignment_score=float(horizon_alignment_score),
         horizon_blocked=bool(horizon_blocked),
         short_model_disagreement=float(short_disagreement),
@@ -1230,6 +1459,7 @@ def build_advice(args: argparse.Namespace) -> AdviceResult:
         probability_gap=float(prob_gap),
         uncertainty_score=float(uncertainty_score),
         uncertainty_blocked=bool(uncertainty_blocked),
+        tail_risk_blocked=bool(tail_risk_blocked),
         max_uncertainty=max_uncertainty,
         min_direction_separation=min_direction_separation,
         meta_filter_enabled=bool(meta_filter_enabled),
@@ -1287,6 +1517,7 @@ def main() -> None:
     print(f"timestamp: {advice.timestamp}")
     print(f"market_price: {advice.market_price:.2f}")
     print(f"regime: {advice.regime}")
+    print(f"regime_source: {advice.regime_source} (confidence={advice.regime_confidence:.3f})")
     print(f"model_regime_used: {advice.model_regime_used}")
     print(f"short_probability: {advice.short_probability:.4f}")
     print(f"long_probability: {advice.long_probability:.4f}")

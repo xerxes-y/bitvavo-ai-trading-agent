@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from functools import lru_cache
 import re
 from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote
@@ -8,6 +9,9 @@ from urllib.parse import quote
 import numpy as np
 import pandas as pd
 import requests
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import Pipeline
 
 
 DEFAULT_NEWS_KEYWORDS = [
@@ -30,6 +34,37 @@ DEFAULT_NEWS_KEYWORDS = [
 ]
 
 
+RISKY_HEADLINE_SAMPLES = [
+    "Major exchange hack drains user funds",
+    "Bitcoin flash crash triggers cascading liquidations",
+    "Regulator sues crypto company over securities violations",
+    "Large insolvency fears spread across crypto lenders",
+    "Critical exploit discovered in leading DeFi protocol",
+    "Fed surprise rate hike pressures risk assets",
+    "Whale sell-off sparks panic across bitcoin market",
+    "Network outage halts exchange withdrawals and deposits",
+    "Court orders strict ban on crypto services",
+    "ETF rejection triggers sharp bitcoin downside",
+    "Exchange bankruptcy rumors intensify in social media",
+    "Massive long liquidation wipes out leveraged traders",
+]
+
+BENIGN_HEADLINE_SAMPLES = [
+    "Bitcoin trades sideways as volatility cools",
+    "Major bank explores blockchain settlement pilot",
+    "Exchange launches new staking product for users",
+    "Crypto conference highlights developer ecosystem growth",
+    "Analysts discuss long-term adoption trends in bitcoin",
+    "Institution reports steady demand for spot bitcoin",
+    "Company announces partnership for custody infrastructure",
+    "Protocol upgrade improves network efficiency",
+    "Market opens flat with moderate trading volume",
+    "Macro calendar quiet and risk assets stabilize",
+    "Bitcoin range-bound near key technical level",
+    "Weekly report shows neutral funding conditions",
+]
+
+
 def _split_csv(raw: Optional[str]) -> List[str]:
     if raw is None:
         return []
@@ -39,6 +74,35 @@ def _split_csv(raw: Optional[str]) -> List[str]:
         if t:
             out.append(t)
     return out
+
+
+@lru_cache(maxsize=1)
+def _news_nlp_model():
+    texts = RISKY_HEADLINE_SAMPLES + BENIGN_HEADLINE_SAMPLES
+    y = np.asarray([1] * len(RISKY_HEADLINE_SAMPLES) + [0] * len(BENIGN_HEADLINE_SAMPLES), dtype=int)
+    model = Pipeline(
+        steps=[
+            (
+                "tfidf",
+                TfidfVectorizer(
+                    ngram_range=(1, 2),
+                    min_df=1,
+                    max_features=2000,
+                    lowercase=True,
+                ),
+            ),
+            (
+                "clf",
+                LogisticRegression(
+                    max_iter=1200,
+                    class_weight="balanced",
+                    C=1.5,
+                ),
+            ),
+        ]
+    )
+    model.fit(texts, y)
+    return model
 
 
 def _parse_ts(value) -> Optional[pd.Timestamp]:
@@ -193,6 +257,10 @@ def compute_news_risk(
     kw = [k.strip().lower() for k in keywords if str(k).strip()]
     if not kw:
         kw = list(DEFAULT_NEWS_KEYWORDS)
+    try:
+        nlp_model = _news_nlp_model()
+    except Exception:
+        nlp_model = None
 
     def _match_count(text: str) -> int:
         count = 0
@@ -228,15 +296,25 @@ def compute_news_risk(
                 str(item.get("categories") or ""),
             ]
         ).lower()
+        title_text = str(item.get("title") or "").strip()
         match_count = _match_count(text)
 
-        # Recent + keyword dense headlines get higher risk.
+        if nlp_model is not None:
+            try:
+                nlp_score = float(nlp_model.predict_proba([text])[0, 1])
+            except Exception:
+                nlp_score = 0.0
+        else:
+            nlp_score = 0.0
+
+        # Combine NLP risk + keyword density + recency.
         recency = max(0.0, 1.0 - age_min / max(1.0, float(lookback_minutes)))
-        score = 0.10 + 0.20 * min(4, match_count) + 0.20 * recency
+        keyword_component = min(1.0, 0.25 * min(4, match_count))
+        score = 0.55 * nlp_score + 0.25 * keyword_component + 0.20 * recency
         score = float(np.clip(score, 0.0, 1.0))
         if score > best_score:
             best_score = score
-            best_title = str(item.get("title") or "")
+            best_title = title_text
 
     blocked = bool(best_score >= float(block_threshold))
     return {

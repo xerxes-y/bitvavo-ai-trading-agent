@@ -15,6 +15,7 @@ from typing import Dict, List, Optional
 import requests
 
 from trading_ai.advice import build_advice
+from trading_ai.execution_ledger import append_execution_rows
 
 
 def _parse_args() -> argparse.Namespace:
@@ -97,6 +98,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--webhook-timeout", type=int, default=10)
     parser.add_argument("--max-runs", type=int, default=None, help="Stop after N runs (for testing)")
     parser.add_argument("--state-file", type=str, default="outputs/monitor_state.json")
+    parser.add_argument("--execution-ledger-file", type=str, default="outputs/agent/execution_ledger.jsonl")
     parser.add_argument("--reset-state", action="store_true")
     parser.add_argument("--feedback-delay-runs", type=int, default=12)
     parser.add_argument("--feedback-history-size", type=int, default=500)
@@ -368,6 +370,9 @@ def _settle_feedback_signals(
         action = str(sample.get("action", ""))
         entry_price = _safe_float(sample.get("entry_price"), 0.0)
         entry_run = int(_safe_float(sample.get("entry_run"), current_run))
+        context = sample.get("context", {})
+        if not isinstance(context, dict):
+            context = {}
         hold_runs = max(0, current_run - entry_run)
 
         if hold_runs < feedback_delay_runs:
@@ -391,7 +396,12 @@ def _settle_feedback_signals(
             "entry_price": float(entry_price),
             "exit_price": float(current_price),
             "net_return": float(net_return),
+            "realized_net_return": float(net_return),
         }
+        for key, value in context.items():
+            if key in realized:
+                continue
+            realized[key] = value
         settled_now.append(realized)
 
         eq = max(1e-9, _safe_float(state.get("equity", 1.0), 1.0))
@@ -417,7 +427,15 @@ def _settle_feedback_signals(
     return settled_now
 
 
-def _record_signal_sample(state: Dict[str, object], *, action: str, price: float, run_idx: int, max_pending: int) -> None:
+def _record_signal_sample(
+    state: Dict[str, object],
+    *,
+    action: str,
+    price: float,
+    run_idx: int,
+    max_pending: int,
+    context: Optional[Dict[str, object]] = None,
+) -> None:
     if action not in {"long", "short"}:
         return
     if price <= 0:
@@ -429,6 +447,7 @@ def _record_signal_sample(state: Dict[str, object], *, action: str, price: float
             "action": action,
             "entry_price": float(price),
             "entry_run": int(run_idx),
+            "context": dict(context or {}),
         }
     )
     if max_pending > 0 and len(pending) > max_pending:
@@ -542,6 +561,12 @@ def _trigger_retrain(args: argparse.Namespace) -> Dict[str, object]:
     threshold_objective = str(cfg.get("threshold_objective", "pnl"))
     threshold_fee_rate = float(cfg.get("threshold_fee_rate", args.fee_rate))
     calibration_method = str(cfg.get("calibration_method", "isotonic"))
+    model_div_cfg = cfg.get("model_diversity", {}) if isinstance(cfg.get("model_diversity"), dict) else {}
+    diversity_enabled = bool(model_div_cfg.get("enabled", True))
+    tcn_channels = int(model_div_cfg.get("tcn_channels", 64))
+    tcn_dropout = float(model_div_cfg.get("tcn_dropout", 0.2))
+    return_cfg = cfg.get("return_models", {}) if isinstance(cfg.get("return_models"), dict) else {}
+    return_models_enabled = bool(return_cfg.get("enabled", True))
     split_cfg = cfg.get("split", {}) if isinstance(cfg.get("split"), dict) else {}
     purge_bars = int(split_cfg.get("purge_bars", 0))
     embargo_bars = int(split_cfg.get("embargo_bars", 0))
@@ -583,12 +608,18 @@ def _trigger_retrain(args: argparse.Namespace) -> Dict[str, object]:
         str(args.retrain_dl_epochs),
         "--dl-patience",
         str(args.retrain_dl_patience),
+        "--tcn-channels",
+        str(tcn_channels),
+        "--tcn-dropout",
+        str(tcn_dropout),
         "--threshold-objective",
         threshold_objective,
         "--threshold-fee-rate",
         str(threshold_fee_rate),
         "--calibration-method",
         calibration_method,
+        "--execution-ledger",
+        str(args.execution_ledger_file),
         "--regime-vol-window",
         str(regime_vol_window),
         "--regime-trend-window",
@@ -600,6 +631,10 @@ def _trigger_retrain(args: argparse.Namespace) -> Dict[str, object]:
         cmd.extend(["--aux-intervals", aux_raw])
     if args.disable_meta_filter:
         cmd.append("--disable-meta-filter")
+    if not diversity_enabled:
+        cmd.append("--disable-model-diversity")
+    if not return_models_enabled:
+        cmd.append("--disable-return-models")
     if args.meta_min_confidence is not None:
         cmd.extend(["--meta-min-confidence", str(args.meta_min_confidence)])
     if args.drift_threshold is not None:
@@ -779,12 +814,27 @@ def main() -> None:
             payload["drift_streak"] = int(drift_streak)
 
             if emitted and payload["action"] in {"long", "short"}:
+                signal_context = {
+                    "run_time_utc": run_time_utc,
+                    "action": str(payload.get("action", "")),
+                    "order_action": str(payload.get("order_action", "")),
+                    "short_probability": float(_safe_float(payload.get("short_probability"), 0.0)),
+                    "long_probability": float(_safe_float(payload.get("long_probability"), 0.0)),
+                    "short_threshold": float(_safe_float(payload.get("short_threshold"), 0.0)),
+                    "long_threshold": float(_safe_float(payload.get("long_threshold"), 0.0)),
+                    "short_model_disagreement": float(_safe_float(payload.get("short_model_disagreement"), 0.0)),
+                    "long_model_disagreement": float(_safe_float(payload.get("long_model_disagreement"), 0.0)),
+                    "confidence": float(_safe_float(payload.get("confidence"), 0.0)),
+                    "expected_net_return_selected": float(_safe_float(payload.get("expected_net_return_selected"), 0.0)),
+                    "decision_reason": str(payload.get("decision_reason", "")),
+                }
                 _record_signal_sample(
                     state,
                     action=str(payload["action"]),
                     price=current_price,
                     run_idx=runs,
                     max_pending=int(args.feedback_history_size),
+                    context=signal_context,
                 )
 
             payload["feedback_settled_now"] = int(len(settled_now))
@@ -813,6 +863,8 @@ def main() -> None:
 
             _print_signal(payload, emitted)
             _append_jsonl(log_path, payload)
+            if settled_now and getattr(args, "execution_ledger_file", None):
+                append_execution_rows(Path(args.execution_ledger_file), settled_now)
 
             if emitted and args.webhook_url:
                 _send_webhook(args.webhook_url, payload, args.webhook_timeout)

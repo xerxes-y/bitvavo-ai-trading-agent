@@ -21,12 +21,21 @@ from trading_ai.labels import (
     make_short_labels,
     make_short_labels_triple_barrier,
 )
+from trading_ai.execution_ledger import ledger_to_meta_dataset, read_execution_rows
 from trading_ai.multi_timeframe import (
     build_multi_timeframe_features,
     load_candle_frames,
     parse_aux_intervals,
 )
-from trading_ai.models import DeepShortModel, MLShortModel, build_sequences
+from trading_ai.models import (
+    DeepShortModel,
+    DeepTemporalCNNModel,
+    MLShortModel,
+    TreeShortModel,
+    build_sequences,
+)
+from trading_ai.regime import REGIME_NAMES, compute_regime_labels, fit_regime_classifier
+from trading_ai.returns import fit_return_model_bundle
 
 
 def _safe_auc(y_true: np.ndarray, y_prob: np.ndarray) -> Optional[float]:
@@ -314,6 +323,7 @@ def _fit_meta_filter(
     fee_rate: float,
     min_target_return: float,
     min_confidence: float,
+    execution_meta_df: Optional[pd.DataFrame] = None,
 ) -> Dict[str, object]:
     result: Dict[str, object] = {
         "enabled": False,
@@ -340,8 +350,20 @@ def _fit_meta_filter(
     result["val_samples"] = int(len(val_meta))
     result["test_samples"] = int(len(test_meta))
 
+    ledger_samples_used = 0
+    if isinstance(execution_meta_df, pd.DataFrame) and len(execution_meta_df):
+        cols = [*META_FEATURE_COLS, "meta_target"]
+        available_cols = [c for c in cols if c in execution_meta_df.columns]
+        if len(available_cols) == len(cols):
+            ledger_meta = execution_meta_df[cols].copy()
+            ledger_meta = ledger_meta.replace([np.inf, -np.inf], np.nan).dropna(subset=cols)
+            if len(ledger_meta):
+                val_meta = pd.concat([val_meta, ledger_meta], ignore_index=True)
+                ledger_samples_used = int(len(ledger_meta))
+
     if len(val_meta) < 80:
         result["reason"] = "insufficient_validation_samples"
+        result["metrics"] = {"ledger_samples_used": int(ledger_samples_used)}
         return result
 
     y_val = val_meta["meta_target"].to_numpy(dtype=int)
@@ -372,6 +394,7 @@ def _fit_meta_filter(
     val_precision, val_recall = _safe_precision_recall(y_val, val_pred)
 
     metrics: Dict[str, object] = {
+        "ledger_samples_used": int(ledger_samples_used),
         "validation": {
             "samples": int(len(y_val)),
             "positive_rate": float(np.mean(y_val)),
@@ -435,39 +458,6 @@ def _feature_reference_stats(df: pd.DataFrame, feature_cols: List[str], train_id
     return ref
 
 
-REGIME_NAMES = ("trend_up", "trend_down", "high_vol", "range")
-
-
-def _compute_regime_labels(
-    work: pd.DataFrame,
-    *,
-    vol_window: int,
-    trend_window: int,
-) -> pd.Series:
-    close = pd.to_numeric(work["close"], errors="coerce")
-    ret = close.pct_change()
-    vol = ret.rolling(max(5, int(vol_window))).std()
-    vol_ref = vol.rolling(max(40, int(vol_window) * 4)).quantile(0.75)
-    ema_fast = close.ewm(span=max(6, int(trend_window) // 4), adjust=False).mean()
-    ema_slow = close.ewm(span=max(12, int(trend_window)), adjust=False).mean()
-    trend_strength = (ema_fast / ema_slow) - 1.0
-
-    labels = np.full(len(work), "range", dtype=object)
-    high_vol_mask = (
-        vol.notna()
-        & vol_ref.notna()
-        & (vol > vol_ref)
-        & (vol > 0)
-    )
-    labels[high_vol_mask.to_numpy()] = "high_vol"
-
-    trend_up_mask = (~high_vol_mask) & trend_strength.notna() & (trend_strength > 0.004)
-    trend_down_mask = (~high_vol_mask) & trend_strength.notna() & (trend_strength < -0.004)
-    labels[trend_up_mask.to_numpy()] = "trend_up"
-    labels[trend_down_mask.to_numpy()] = "trend_down"
-    return pd.Series(labels, index=work.index, name="regime_label")
-
-
 def _train_regime_specialists(
     *,
     work: pd.DataFrame,
@@ -493,7 +483,7 @@ def _train_regime_specialists(
         "skipped_regimes": {},
     }
 
-    regime_labels = _compute_regime_labels(
+    regime_labels = compute_regime_labels(
         work,
         vol_window=int(args.regime_vol_window),
         trend_window=int(args.regime_trend_window),
@@ -554,9 +544,13 @@ def _train_regime_specialists(
             continue
 
         short_ml_path = output_dir / f"short_ml_model_regime_{regime_name}.joblib"
+        short_tree_path = output_dir / f"short_tree_model_regime_{regime_name}.joblib"
         short_dl_path = output_dir / f"short_deep_model_regime_{regime_name}.pt"
+        short_tcn_path = output_dir / f"short_tcn_model_regime_{regime_name}.pt"
         long_ml_path = output_dir / f"long_ml_model_regime_{regime_name}.joblib"
+        long_tree_path = output_dir / f"long_tree_model_regime_{regime_name}.joblib"
         long_dl_path = output_dir / f"long_deep_model_regime_{regime_name}.pt"
+        long_tcn_path = output_dir / f"long_tcn_model_regime_{regime_name}.pt"
         short_cal_path = output_dir / f"short_calibrator_regime_{regime_name}.joblib"
         long_cal_path = output_dir / f"long_calibrator_regime_{regime_name}.joblib"
 
@@ -564,6 +558,14 @@ def _train_regime_specialists(
         short_res["deep_model"].save(str(short_dl_path))
         long_res["ml_model"].save(str(long_ml_path))
         long_res["deep_model"].save(str(long_dl_path))
+        if short_res.get("tree_model") is not None:
+            short_res["tree_model"].save(str(short_tree_path))
+        if short_res.get("tcn_model") is not None:
+            short_res["tcn_model"].save(str(short_tcn_path))
+        if long_res.get("tree_model") is not None:
+            long_res["tree_model"].save(str(long_tree_path))
+        if long_res.get("tcn_model") is not None:
+            long_res["tcn_model"].save(str(long_tcn_path))
 
         if short_res["calibrator"] is not None:
             joblib.dump(short_res["calibrator"], short_cal_path)
@@ -576,10 +578,14 @@ def _train_regime_specialists(
             "long": long_res["metrics"]["model"],
             "model_files": {
                 "short_ml": short_ml_path.name,
+                "short_tree": short_tree_path.name if short_res.get("tree_model") is not None else None,
                 "short_deep": short_dl_path.name,
+                "short_tcn": short_tcn_path.name if short_res.get("tcn_model") is not None else None,
                 "short_calibrator": short_cal_path.name if short_res["calibrator"] is not None else None,
                 "long_ml": long_ml_path.name,
+                "long_tree": long_tree_path.name if long_res.get("tree_model") is not None else None,
                 "long_deep": long_dl_path.name,
+                "long_tcn": long_tcn_path.name if long_res.get("tcn_model") is not None else None,
                 "long_calibrator": long_cal_path.name if long_res["calibrator"] is not None else None,
             },
         }
@@ -681,6 +687,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--dl-batch-size", type=int, default=128)
     parser.add_argument("--dl-lr", type=float, default=1e-3)
     parser.add_argument("--dl-patience", type=int, default=5)
+    parser.add_argument("--tcn-channels", type=int, default=64)
+    parser.add_argument("--tcn-dropout", type=float, default=0.2)
+    parser.add_argument("--disable-model-diversity", action="store_true")
 
     parser.add_argument("--threshold-objective", choices=["f1", "pnl"], default="pnl")
     parser.add_argument("--threshold-fee-rate", type=float, default=0.001)
@@ -690,6 +699,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--disable-meta-filter", action="store_true")
     parser.add_argument("--meta-min-confidence", type=float, default=0.55)
     parser.add_argument("--meta-target-min-return", type=float, default=0.0)
+    parser.add_argument("--execution-ledger", type=str, default=None)
+    parser.add_argument("--execution-ledger-max-rows", type=int, default=5000)
+    parser.add_argument("--disable-return-models", action="store_true")
     parser.add_argument("--enable-regime-models", action="store_true")
     parser.add_argument("--regime-vol-window", type=int, default=48)
     parser.add_argument("--regime-trend-window", type=int, default=96)
@@ -731,6 +743,15 @@ def _train_directional_model(
     ml_model = MLShortModel()
     ml_model.fit(x[train_idx], y_train)
 
+    tree_model: Optional[TreeShortModel] = None
+    tree_enabled = not bool(getattr(args, "disable_model_diversity", False))
+    if tree_enabled:
+        try:
+            tree_model = TreeShortModel()
+            tree_model.fit(x[train_idx], y_train)
+        except Exception:
+            tree_model = None
+
     seq_x, seq_y, seq_rows = build_sequences(x, y, seq_len=seq_len)
     if len(seq_rows) == 0:
         raise ValueError(f"{direction}: no sequences were built")
@@ -748,6 +769,7 @@ def _train_directional_model(
         lr=args.dl_lr,
         patience=args.dl_patience,
     )
+    tcn_model: Optional[DeepTemporalCNNModel] = None
 
     history = list(
         deep_model.fit(
@@ -757,11 +779,43 @@ def _train_directional_model(
             seq_y[seq_val_mask],
         )
     )
+    history_tcn = []
+    if not bool(getattr(args, "disable_model_diversity", False)):
+        try:
+            tcn_model = DeepTemporalCNNModel(
+                input_size=feature_count,
+                channels=int(getattr(args, "tcn_channels", args.dl_hidden)),
+                dropout=float(getattr(args, "tcn_dropout", 0.2)),
+                epochs=args.dl_epochs,
+                batch_size=args.dl_batch_size,
+                lr=args.dl_lr,
+                patience=args.dl_patience,
+            )
+            history_tcn = list(
+                tcn_model.fit(
+                    seq_x[seq_train_mask],
+                    seq_y[seq_train_mask],
+                    seq_x[seq_val_mask],
+                    seq_y[seq_val_mask],
+                )
+            )
+        except Exception:
+            tcn_model = None
+            history_tcn = []
 
     p_ml_all = ml_model.predict_proba(x)
+    if tree_model is not None:
+        p_tree_all = tree_model.predict_proba(x)
+    else:
+        p_tree_all = p_ml_all
 
-    seq_probs = deep_model.predict_proba(seq_x)
-    dl_by_row = {int(row): float(prob) for row, prob in zip(seq_rows, seq_probs)}
+    seq_probs_lstm = deep_model.predict_proba(seq_x)
+    dl_by_row = {int(row): float(prob) for row, prob in zip(seq_rows, seq_probs_lstm)}
+    if tcn_model is not None:
+        seq_probs_tcn = tcn_model.predict_proba(seq_x)
+        tcn_by_row = {int(row): float(prob) for row, prob in zip(seq_rows, seq_probs_tcn)}
+    else:
+        tcn_by_row = {}
 
     val_rows = np.asarray([r for r in val_idx if int(r) in dl_by_row], dtype=int)
     test_rows = np.asarray([r for r in test_idx if int(r) in dl_by_row], dtype=int)
@@ -769,12 +823,21 @@ def _train_directional_model(
         raise ValueError(f"{direction}: no overlapping val/test rows for DL")
 
     p_ml_val = p_ml_all[val_rows]
-    p_dl_val = np.asarray([dl_by_row[int(r)] for r in val_rows], dtype=np.float32)
+    p_tree_val = p_tree_all[val_rows]
+    p_classical_val = 0.5 * (p_ml_val + p_tree_val) if tree_model is not None else p_ml_val
+
+    p_dl_lstm_val = np.asarray([dl_by_row[int(r)] for r in val_rows], dtype=np.float32)
+    if tcn_model is not None:
+        p_dl_tcn_val = np.asarray([tcn_by_row.get(int(r), dl_by_row[int(r)]) for r in val_rows], dtype=np.float32)
+        p_deep_val = 0.5 * (p_dl_lstm_val + p_dl_tcn_val)
+    else:
+        p_dl_tcn_val = p_dl_lstm_val
+        p_deep_val = p_dl_lstm_val
     y_val = y[val_rows]
     fwd_ret_val = work.loc[val_rows, "fwd_ret"].to_numpy(dtype=float)
 
-    ensemble_w, val_logloss_raw = _optimize_ensemble_weight(y_val, p_ml_val, p_dl_val)
-    p_ens_val_raw = ensemble_w * p_dl_val + (1.0 - ensemble_w) * p_ml_val
+    ensemble_w, val_logloss_raw = _optimize_ensemble_weight(y_val, p_classical_val, p_deep_val)
+    p_ens_val_raw = ensemble_w * p_deep_val + (1.0 - ensemble_w) * p_classical_val
 
     calibrator = _fit_calibrator(y_val, p_ens_val_raw, method=args.calibration_method)
     p_ens_val = _apply_calibrator(calibrator, p_ens_val_raw)
@@ -790,8 +853,18 @@ def _train_directional_model(
     enter_threshold = threshold_pnl if args.threshold_objective == "pnl" else threshold_f1
 
     p_ml_test = p_ml_all[test_rows]
-    p_dl_test = np.asarray([dl_by_row[int(r)] for r in test_rows], dtype=np.float32)
-    p_ens_test_raw = ensemble_w * p_dl_test + (1.0 - ensemble_w) * p_ml_test
+    p_tree_test = p_tree_all[test_rows]
+    p_classical_test = 0.5 * (p_ml_test + p_tree_test) if tree_model is not None else p_ml_test
+
+    p_dl_lstm_test = np.asarray([dl_by_row[int(r)] for r in test_rows], dtype=np.float32)
+    if tcn_model is not None:
+        p_dl_tcn_test = np.asarray([tcn_by_row.get(int(r), dl_by_row[int(r)]) for r in test_rows], dtype=np.float32)
+        p_deep_test = 0.5 * (p_dl_lstm_test + p_dl_tcn_test)
+    else:
+        p_dl_tcn_test = p_dl_lstm_test
+        p_deep_test = p_dl_lstm_test
+
+    p_ens_test_raw = ensemble_w * p_deep_test + (1.0 - ensemble_w) * p_classical_test
     p_ens_test = _apply_calibrator(calibrator, p_ens_test_raw)
     y_test = y[test_rows]
 
@@ -812,6 +885,13 @@ def _train_directional_model(
             "ensemble_dl_weight": float(ensemble_w),
             "ensemble_ml_weight": float(1.0 - ensemble_w),
             "enter_threshold": float(enter_threshold),
+            "model_diversity_enabled": bool(tree_model is not None or tcn_model is not None),
+            "tree_enabled": bool(tree_model is not None),
+            "tcn_enabled": bool(tcn_model is not None),
+            "classical_ml_weight": 0.5 if tree_model is not None else 1.0,
+            "classical_tree_weight": 0.5 if tree_model is not None else 0.0,
+            "deep_lstm_weight": 0.5 if tcn_model is not None else 1.0,
+            "deep_tcn_weight": 0.5 if tcn_model is not None else 0.0,
         },
         "calibration": {
             "method": args.calibration_method,
@@ -828,6 +908,9 @@ def _train_directional_model(
         "deep_training": [
             {"epoch": h.epoch, "train_loss": h.train_loss, "val_loss": h.val_loss} for h in history
         ],
+        "deep_training_tcn": [
+            {"epoch": h.epoch, "train_loss": h.train_loss, "val_loss": h.val_loss} for h in history_tcn
+        ],
     }
 
     fwd_cols = [c for c in work.columns if c.startswith("fwd_ret_h")]
@@ -839,8 +922,12 @@ def _train_directional_model(
         "volume": work.loc[test_rows, "volume"].to_numpy(dtype=float),
         "target": y_test.astype(int),
         "fwd_ret": work.loc[test_rows, "fwd_ret"].to_numpy(dtype=float),
-        "p_ml": p_ml_test.astype(float),
-        "p_dl": p_dl_test.astype(float),
+        "p_ml": p_classical_test.astype(float),
+        "p_dl": p_deep_test.astype(float),
+        "p_ml_lr": p_ml_test.astype(float),
+        "p_ml_tree": p_tree_test.astype(float),
+        "p_dl_lstm": p_dl_lstm_test.astype(float),
+        "p_dl_tcn": p_dl_tcn_test.astype(float),
         "p_ensemble_raw": p_ens_test_raw.astype(float),
         "p_ensemble": p_ens_test.astype(float),
         "enter_threshold": float(enter_threshold),
@@ -860,8 +947,12 @@ def _train_directional_model(
         "volume": work.loc[val_rows, "volume"].to_numpy(dtype=float),
         "target": y_val.astype(int),
         "fwd_ret": work.loc[val_rows, "fwd_ret"].to_numpy(dtype=float),
-        "p_ml": p_ml_val.astype(float),
-        "p_dl": p_dl_val.astype(float),
+        "p_ml": p_classical_val.astype(float),
+        "p_dl": p_deep_val.astype(float),
+        "p_ml_lr": p_ml_val.astype(float),
+        "p_ml_tree": p_tree_val.astype(float),
+        "p_dl_lstm": p_dl_lstm_val.astype(float),
+        "p_dl_tcn": p_dl_tcn_val.astype(float),
         "p_ensemble_raw": p_ens_val_raw.astype(float),
         "p_ensemble": p_ens_val.astype(float),
         "enter_threshold": float(enter_threshold),
@@ -876,7 +967,9 @@ def _train_directional_model(
     return {
         "direction": direction,
         "ml_model": ml_model,
+        "tree_model": tree_model,
         "deep_model": deep_model,
+        "tcn_model": tcn_model,
         "calibrator": calibrator,
         "metrics": metrics,
         "pred_val_df": pred_val_df,
@@ -895,6 +988,12 @@ def main() -> None:
         raise ValueError("--purge-bars must be >= 0")
     if args.embargo_bars < 0:
         raise ValueError("--embargo-bars must be >= 0")
+    if args.tcn_channels <= 0:
+        raise ValueError("--tcn-channels must be > 0")
+    if not (0.0 <= args.tcn_dropout < 1.0):
+        raise ValueError("--tcn-dropout must be in [0, 1)")
+    if args.execution_ledger_max_rows <= 0:
+        raise ValueError("--execution-ledger-max-rows must be > 0")
     if args.regime_vol_window <= 0 or args.regime_trend_window <= 0:
         raise ValueError("--regime-vol-window and --regime-trend-window must be > 0")
 
@@ -1006,9 +1105,13 @@ def main() -> None:
     )
 
     short_ml_path = output_dir / "short_ml_model.joblib"
+    short_tree_path = output_dir / "short_tree_model.joblib"
     short_dl_path = output_dir / "short_deep_model.pt"
+    short_tcn_path = output_dir / "short_tcn_model.pt"
     long_ml_path = output_dir / "long_ml_model.joblib"
+    long_tree_path = output_dir / "long_tree_model.joblib"
     long_dl_path = output_dir / "long_deep_model.pt"
+    long_tcn_path = output_dir / "long_tcn_model.pt"
     short_calib_path = output_dir / "short_calibrator.joblib"
     long_calib_path = output_dir / "long_calibrator.joblib"
 
@@ -1020,6 +1123,14 @@ def main() -> None:
     short_result["deep_model"].save(str(short_dl_path))
     long_result["ml_model"].save(str(long_ml_path))
     long_result["deep_model"].save(str(long_dl_path))
+    if short_result.get("tree_model") is not None:
+        short_result["tree_model"].save(str(short_tree_path))
+    if short_result.get("tcn_model") is not None:
+        short_result["tcn_model"].save(str(short_tcn_path))
+    if long_result.get("tree_model") is not None:
+        long_result["tree_model"].save(str(long_tree_path))
+    if long_result.get("tcn_model") is not None:
+        long_result["tcn_model"].save(str(long_tcn_path))
 
     short_result["ml_model"].save(str(legacy_ml_path))
     short_result["deep_model"].save(str(legacy_dl_path))
@@ -1113,6 +1224,16 @@ def main() -> None:
             test_pred_df[c] = merged[c]
 
     meta_model_path = output_dir / "trade_filter_model.joblib"
+    execution_meta_df = pd.DataFrame()
+    if args.execution_ledger:
+        ledger_df = read_execution_rows(
+            Path(args.execution_ledger),
+            max_rows=int(args.execution_ledger_max_rows),
+        )
+        execution_meta_df = ledger_to_meta_dataset(
+            ledger_df=ledger_df,
+            min_target_return=float(args.meta_target_min_return),
+        )
     meta_result: Dict[str, object] = {
         "enabled": False,
         "reason": "disabled_by_flag",
@@ -1126,6 +1247,7 @@ def main() -> None:
             fee_rate=args.threshold_fee_rate,
             min_target_return=args.meta_target_min_return,
             min_confidence=args.meta_min_confidence,
+            execution_meta_df=execution_meta_df,
         )
 
     if bool(meta_result.get("enabled")) and meta_result.get("model") is not None:
@@ -1176,6 +1298,47 @@ def main() -> None:
             args=args,
             output_dir=output_dir,
         )
+
+    regime_labels = compute_regime_labels(
+        work,
+        vol_window=int(args.regime_vol_window),
+        trend_window=int(args.regime_trend_window),
+    )
+    regime_classifier_path = output_dir / "regime_classifier.joblib"
+    regime_classifier_result = fit_regime_classifier(
+        work=work,
+        feature_cols=feature_cols,
+        regime_labels=regime_labels,
+        train_idx=train_idx,
+        val_idx=val_idx,
+        test_idx=test_idx,
+        min_train_samples=max(250, int(args.regime_min_train_samples)),
+        min_eval_samples=max(80, int(min(args.regime_min_val_samples, args.regime_min_test_samples))),
+    )
+    regime_classifier_enabled = bool(regime_classifier_result.get("enabled")) and regime_classifier_result.get("model") is not None
+    if regime_classifier_enabled:
+        joblib.dump(regime_classifier_result["model"], regime_classifier_path)
+
+    return_model_short_path = output_dir / "return_model_short.joblib"
+    return_model_long_path = output_dir / "return_model_long.joblib"
+    return_model_short_result: Dict[str, object] = {"enabled": False, "reason": "disabled_by_flag", "metrics": {}}
+    return_model_long_result: Dict[str, object] = {"enabled": False, "reason": "disabled_by_flag", "metrics": {}}
+    if not args.disable_return_models:
+        return_model_short_result = fit_return_model_bundle(
+            train_pred_df=merged_val,
+            test_pred_df=merged,
+            direction="short",
+        )
+        return_model_long_result = fit_return_model_bundle(
+            train_pred_df=merged_val,
+            test_pred_df=merged,
+            direction="long",
+        )
+        if bool(return_model_short_result.get("enabled")) and return_model_short_result.get("model") is not None:
+            joblib.dump(return_model_short_result["model"], return_model_short_path)
+        if bool(return_model_long_result.get("enabled")) and return_model_long_result.get("model") is not None:
+            joblib.dump(return_model_long_result["model"], return_model_long_path)
+
     if "meta_trade_probability" not in test_pred_df.columns:
         test_pred_df["meta_trade_probability"] = np.nan
     if "meta_trade_allowed" not in test_pred_df.columns:
@@ -1189,7 +1352,7 @@ def main() -> None:
     test_pred_df["meta_trade_allowed"] = pd.to_numeric(test_pred_df["meta_trade_allowed"], errors="coerce").fillna(0).astype(int)
 
     config = {
-        "model_version": "dual_direction_v3",
+        "model_version": "dual_direction_v4",
         "feature_cols": feature_cols,
         "seq_len": args.seq_len,
         "horizon_bars": args.horizon_bars,
@@ -1213,12 +1376,33 @@ def main() -> None:
             "feature_cols": META_FEATURE_COLS,
             "reason": meta_result.get("reason", "disabled"),
         },
+        "model_diversity": {
+            "enabled": bool(not args.disable_model_diversity),
+            "tcn_channels": int(args.tcn_channels),
+            "tcn_dropout": float(args.tcn_dropout),
+        },
         "drift": {
             "threshold_default": args.drift_threshold,
             "feature_reference": feature_reference,
         },
         "split": split_info,
         "regime_router": regime_router_cfg,
+        "regime_classifier": {
+            "enabled": bool(regime_classifier_enabled),
+            "model_file": regime_classifier_path.name if regime_classifier_enabled else None,
+            "reason": regime_classifier_result.get("reason", "disabled"),
+        },
+        "return_models": {
+            "enabled": bool(
+                (return_model_short_result.get("enabled") is True)
+                and (return_model_long_result.get("enabled") is True)
+            ),
+            "short_enabled": bool(return_model_short_result.get("enabled")),
+            "long_enabled": bool(return_model_long_result.get("enabled")),
+            "short_reason": return_model_short_result.get("reason", "disabled"),
+            "long_reason": return_model_long_result.get("reason", "disabled"),
+            "feature_cols": return_model_short_result.get("feature_cols", []),
+        },
         # Legacy short keys kept for old commands.
         "ensemble_dl_weight": short_result["metrics"]["model"]["ensemble_dl_weight"],
         "ensemble_ml_weight": short_result["metrics"]["model"]["ensemble_ml_weight"],
@@ -1228,12 +1412,19 @@ def main() -> None:
         "calibration_method": args.calibration_method,
         "model_files": {
             "short_ml": short_ml_path.name,
+            "short_tree": short_tree_path.name if short_result.get("tree_model") is not None else None,
             "short_deep": short_dl_path.name,
+            "short_tcn": short_tcn_path.name if short_result.get("tcn_model") is not None else None,
             "short_calibrator": short_calib_path.name if short_result["calibrator"] is not None else None,
             "long_ml": long_ml_path.name,
+            "long_tree": long_tree_path.name if long_result.get("tree_model") is not None else None,
             "long_deep": long_dl_path.name,
+            "long_tcn": long_tcn_path.name if long_result.get("tcn_model") is not None else None,
             "long_calibrator": long_calib_path.name if long_result["calibrator"] is not None else None,
             "meta_filter": meta_model_path.name if meta_enabled else None,
+            "regime_classifier": regime_classifier_path.name if regime_classifier_enabled else None,
+            "return_model_short": return_model_short_path.name if bool(return_model_short_result.get("enabled")) else None,
+            "return_model_long": return_model_long_path.name if bool(return_model_long_result.get("enabled")) else None,
             "legacy_ml": legacy_ml_path.name,
             "legacy_deep": legacy_dl_path.name,
         },
@@ -1242,6 +1433,7 @@ def main() -> None:
             "market": args.market,
             "interval": args.interval,
             "limit": args.limit,
+            "execution_ledger": args.execution_ledger,
         },
     }
 
@@ -1267,7 +1459,13 @@ def main() -> None:
                 "aux_intervals_used": aux_intervals_used,
             },
             "meta_filter_enabled": meta_enabled,
+            "model_diversity_enabled": bool(not args.disable_model_diversity),
             "regime_router_enabled": bool(regime_router_cfg.get("enabled", False)),
+            "regime_classifier_enabled": bool(regime_classifier_enabled),
+            "return_models_enabled": bool(
+                (return_model_short_result.get("enabled") is True)
+                and (return_model_long_result.get("enabled") is True)
+            ),
         },
         # Backward compatibility: default validation/test sections map to short direction.
         "validation": short_result["metrics"]["validation"],
@@ -1280,6 +1478,13 @@ def main() -> None:
             "threshold_default": float(args.drift_threshold),
         },
         "regime_router": regime_router_metrics,
+        "regime_classifier": regime_classifier_result.get("metrics", {}),
+        "return_models": {
+            "short": return_model_short_result.get("metrics", {}),
+            "long": return_model_long_result.get("metrics", {}),
+            "short_reason": return_model_short_result.get("reason", "disabled"),
+            "long_reason": return_model_long_result.get("reason", "disabled"),
+        },
     }
 
     cfg_path = output_dir / "config.json"
@@ -1322,6 +1527,16 @@ def main() -> None:
         "Regime router enabled: "
         f"{bool(regime_router_cfg.get('enabled', False))} "
         f"(trained={regime_router_metrics.get('trained_regimes', [])})"
+    )
+    print(
+        "Regime classifier enabled: "
+        f"{bool(regime_classifier_enabled)} "
+        f"({regime_classifier_result.get('reason', 'n/a')})"
+    )
+    print(
+        "Return models enabled: "
+        f"short={bool(return_model_short_result.get('enabled'))} "
+        f"long={bool(return_model_long_result.get('enabled'))}"
     )
     print(
         f"Saved: {short_ml_path}, {short_dl_path}, {long_ml_path}, {long_dl_path}, "

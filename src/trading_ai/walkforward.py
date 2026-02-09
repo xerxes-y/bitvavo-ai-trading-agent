@@ -22,7 +22,7 @@ from trading_ai.multi_timeframe import (
     load_candle_frames,
     parse_aux_intervals,
 )
-from trading_ai.models import DeepShortModel, MLShortModel, build_sequences
+from trading_ai.models import DeepShortModel, DeepTemporalCNNModel, MLShortModel, TreeShortModel, build_sequences
 
 
 def _safe_auc(y_true: np.ndarray, y_prob: np.ndarray) -> Optional[float]:
@@ -195,6 +195,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--dl-batch-size", type=int, default=128)
     parser.add_argument("--dl-lr", type=float, default=1e-3)
     parser.add_argument("--dl-patience", type=int, default=4)
+    parser.add_argument("--tcn-channels", type=int, default=64)
+    parser.add_argument("--tcn-dropout", type=float, default=0.2)
+    parser.add_argument("--disable-model-diversity", action="store_true")
 
     parser.add_argument("--threshold-objective", choices=["f1", "pnl"], default="pnl")
     parser.add_argument("--threshold-fee-rate", type=float, default=0.001)
@@ -306,6 +309,13 @@ def _train_direction_fold(
 
     ml_model = MLShortModel()
     ml_model.fit(x[train_idx], y_train)
+    tree_model: Optional[TreeShortModel] = None
+    if not bool(getattr(args, "disable_model_diversity", False)):
+        try:
+            tree_model = TreeShortModel()
+            tree_model.fit(x[train_idx], y_train)
+        except Exception:
+            tree_model = None
 
     seq_x, seq_y, seq_rows = build_sequences(x, y, seq_len=args.seq_len)
     if len(seq_rows) == 0:
@@ -324,6 +334,7 @@ def _train_direction_fold(
         lr=args.dl_lr,
         patience=args.dl_patience,
     )
+    tcn_model: Optional[DeepTemporalCNNModel] = None
 
     history = list(
         deep_model.fit(
@@ -333,10 +344,43 @@ def _train_direction_fold(
             seq_y[seq_val_mask],
         )
     )
+    history_tcn = []
+    if not bool(getattr(args, "disable_model_diversity", False)):
+        try:
+            tcn_model = DeepTemporalCNNModel(
+                input_size=feature_count,
+                channels=int(getattr(args, "tcn_channels", args.dl_hidden)),
+                dropout=float(getattr(args, "tcn_dropout", 0.2)),
+                epochs=args.dl_epochs,
+                batch_size=args.dl_batch_size,
+                lr=args.dl_lr,
+                patience=args.dl_patience,
+            )
+            history_tcn = list(
+                tcn_model.fit(
+                    seq_x[seq_train_mask],
+                    seq_y[seq_train_mask],
+                    seq_x[seq_val_mask],
+                    seq_y[seq_val_mask],
+                )
+            )
+        except Exception:
+            tcn_model = None
+            history_tcn = []
 
     p_ml_all = ml_model.predict_proba(x)
+    if tree_model is not None:
+        p_tree_all = tree_model.predict_proba(x)
+    else:
+        p_tree_all = p_ml_all
+
     p_dl_seq = deep_model.predict_proba(seq_x)
     dl_by_row = {int(r): float(p) for r, p in zip(seq_rows, p_dl_seq)}
+    if tcn_model is not None:
+        p_tcn_seq = tcn_model.predict_proba(seq_x)
+        tcn_by_row = {int(r): float(p) for r, p in zip(seq_rows, p_tcn_seq)}
+    else:
+        tcn_by_row = {}
 
     val_rows = np.asarray([r for r in val_idx if int(r) in dl_by_row], dtype=int)
     test_rows = np.asarray([r for r in test_idx if int(r) in dl_by_row], dtype=int)
@@ -344,12 +388,20 @@ def _train_direction_fold(
         raise ValueError(f"{direction}: no overlap rows for dl")
 
     p_ml_val = p_ml_all[val_rows]
-    p_dl_val = np.asarray([dl_by_row[int(r)] for r in val_rows], dtype=np.float32)
+    p_tree_val = p_tree_all[val_rows]
+    p_classical_val = 0.5 * (p_ml_val + p_tree_val) if tree_model is not None else p_ml_val
+    p_dl_val_lstm = np.asarray([dl_by_row[int(r)] for r in val_rows], dtype=np.float32)
+    if tcn_model is not None:
+        p_dl_val_tcn = np.asarray([tcn_by_row.get(int(r), dl_by_row[int(r)]) for r in val_rows], dtype=np.float32)
+        p_dl_val = 0.5 * (p_dl_val_lstm + p_dl_val_tcn)
+    else:
+        p_dl_val_tcn = p_dl_val_lstm
+        p_dl_val = p_dl_val_lstm
     y_val = y[val_rows]
     fwd_ret_val = work.loc[val_rows, "fwd_ret"].to_numpy(dtype=float)
 
-    w_dl, val_logloss_raw = _optimize_ensemble_weight(y_val, p_ml_val, p_dl_val)
-    p_val_raw = w_dl * p_dl_val + (1.0 - w_dl) * p_ml_val
+    w_dl, val_logloss_raw = _optimize_ensemble_weight(y_val, p_classical_val, p_dl_val)
+    p_val_raw = w_dl * p_dl_val + (1.0 - w_dl) * p_classical_val
 
     calibrator = _fit_calibrator(y_val, p_val_raw, method=args.calibration_method)
     p_val = _apply_calibrator(calibrator, p_val_raw)
@@ -365,8 +417,16 @@ def _train_direction_fold(
     threshold = th_pnl if args.threshold_objective == "pnl" else th_f1
 
     p_ml_test = p_ml_all[test_rows]
-    p_dl_test = np.asarray([dl_by_row[int(r)] for r in test_rows], dtype=np.float32)
-    p_test_raw = w_dl * p_dl_test + (1.0 - w_dl) * p_ml_test
+    p_tree_test = p_tree_all[test_rows]
+    p_classical_test = 0.5 * (p_ml_test + p_tree_test) if tree_model is not None else p_ml_test
+    p_dl_test_lstm = np.asarray([dl_by_row[int(r)] for r in test_rows], dtype=np.float32)
+    if tcn_model is not None:
+        p_dl_test_tcn = np.asarray([tcn_by_row.get(int(r), dl_by_row[int(r)]) for r in test_rows], dtype=np.float32)
+        p_dl_test = 0.5 * (p_dl_test_lstm + p_dl_test_tcn)
+    else:
+        p_dl_test_tcn = p_dl_test_lstm
+        p_dl_test = p_dl_test_lstm
+    p_test_raw = w_dl * p_dl_test + (1.0 - w_dl) * p_classical_test
     p_test = _apply_calibrator(calibrator, p_test_raw)
     y_test = y[test_rows]
 
@@ -387,6 +447,8 @@ def _train_direction_fold(
             "ensemble_dl_weight": float(w_dl),
             "ensemble_ml_weight": float(1.0 - w_dl),
             "threshold": float(threshold),
+            "tree_enabled": bool(tree_model is not None),
+            "tcn_enabled": bool(tcn_model is not None),
         },
         "threshold_tuning": {
             "f1_threshold": float(th_f1),
@@ -399,6 +461,7 @@ def _train_direction_fold(
             "enabled": bool(calibrator is not None),
         },
         "deep_epochs_ran": int(len(history)),
+        "deep_epochs_ran_tcn": int(len(history_tcn)),
     }
 
     fwd_cols = [c for c in work.columns if c.startswith("fwd_ret_h")]
@@ -408,7 +471,7 @@ def _train_direction_fold(
         "close": work.loc[test_rows, "close"].to_numpy(dtype=float),
         "target": y_test.astype(int),
         "fwd_ret": work.loc[test_rows, "fwd_ret"].to_numpy(dtype=float),
-        "p_ml": p_ml_test.astype(float),
+        "p_ml": p_classical_test.astype(float),
         "p_dl": p_dl_test.astype(float),
         "p_raw": p_test_raw.astype(float),
         "p": p_test.astype(float),
@@ -582,12 +645,31 @@ def _summarize_all_folds(fold_metrics: List[Dict], oos_predictions: pd.DataFrame
         signal_count = int(np.sum(signal_mask))
         signal_long = int((unique_oos.loc[signal_mask, "action"] == "long").sum())
         signal_short = int((unique_oos.loc[signal_mask, "action"] == "short").sum())
+        wins = int(np.sum(net_rets > 0))
+        losses = int(np.sum(net_rets < 0))
+        win_rate = float(wins / signal_count) if signal_count > 0 else 0.0
+        gross_profit = float(np.sum(net_rets[net_rets > 0])) if wins > 0 else 0.0
+        gross_loss = float(np.abs(np.sum(net_rets[net_rets < 0]))) if losses > 0 else 0.0
+        profit_factor = float(gross_profit / gross_loss) if gross_loss > 1e-12 else float("inf")
+        eq_curve = np.cumprod(1.0 + net_rets)
+        peaks = np.maximum.accumulate(eq_curve)
+        drawdowns = 1.0 - (eq_curve / peaks)
+        max_drawdown = float(np.max(drawdowns)) if len(drawdowns) else 0.0
+        volatility = float(np.std(net_rets))
+        sharpe_proxy = float((np.mean(net_rets) / (np.std(net_rets) + 1e-12)) * np.sqrt(len(net_rets)))
     else:
         total_return = 0.0
         avg_return = 0.0
         signal_count = 0
         signal_long = 0
         signal_short = 0
+        win_rate = 0.0
+        profit_factor = 0.0
+        max_drawdown = 0.0
+        volatility = 0.0
+        sharpe_proxy = 0.0
+
+    turnover_ratio = float(signal_count / max(1, len(unique_oos))) if len(unique_oos) else 0.0
 
     summary = {
         "folds": int(len(fold_metrics)),
@@ -599,6 +681,12 @@ def _summarize_all_folds(fold_metrics: List[Dict], oos_predictions: pd.DataFrame
         "oos_signal_count": signal_count,
         "oos_signal_long_count": signal_long,
         "oos_signal_short_count": signal_short,
+        "oos_win_rate": win_rate,
+        "oos_profit_factor": profit_factor,
+        "oos_max_drawdown": max_drawdown,
+        "oos_return_volatility": volatility,
+        "oos_sharpe_proxy": sharpe_proxy,
+        "oos_turnover_ratio": turnover_ratio,
         "oos_unique_rows": int(len(unique_oos)),
     }
     return summary
@@ -619,6 +707,10 @@ def main() -> None:
         raise ValueError("--purge-bars must be >= 0")
     if args.embargo_bars < 0:
         raise ValueError("--embargo-bars must be >= 0")
+    if args.tcn_channels <= 0:
+        raise ValueError("--tcn-channels must be > 0")
+    if not (0.0 <= args.tcn_dropout < 1.0):
+        raise ValueError("--tcn-dropout must be in [0,1)")
 
     multipliers = _parse_horizon_multipliers(args.multi_horizon_multipliers)
 
@@ -846,6 +938,9 @@ def main() -> None:
             "dl_batch_size": args.dl_batch_size,
             "dl_lr": args.dl_lr,
             "dl_patience": args.dl_patience,
+            "tcn_channels": args.tcn_channels,
+            "tcn_dropout": args.tcn_dropout,
+            "model_diversity_enabled": bool(not args.disable_model_diversity),
             "calibration_method": args.calibration_method,
         },
         "threshold": {

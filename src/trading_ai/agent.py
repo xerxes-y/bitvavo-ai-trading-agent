@@ -9,6 +9,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List
 
+from trading_ai.champion import (
+    compute_candidate_score,
+    load_champion_metadata,
+    promote_candidate_artifacts,
+    should_promote_candidate,
+)
+
 
 def _source_flags(args: argparse.Namespace) -> List[str]:
     if args.csv:
@@ -73,12 +80,18 @@ def _write_markdown(path: Path, report: Dict) -> None:
             f"- advice_flow_imbalance: {report['metrics'].get('advice_flow_imbalance')}",
             f"- advice_event_risk_score: {report['metrics'].get('advice_event_risk_score')}",
             f"- tuning_best_score: {report['metrics'].get('tuning_best_score')}",
+            f"- candidate_score: {report['metrics'].get('candidate_score')}",
             "",
             "## Recommendation",
             f"- order_action: {report['recommendation'].get('order_action')}",
             f"- recommended_margin_eur: {report['recommendation'].get('recommended_margin_eur')}",
             f"- recommended_notional_eur: {report['recommendation'].get('recommended_notional_eur')}",
             f"- max_loss_if_stop_eur: {report['recommendation'].get('max_loss_if_stop_eur')}",
+            "",
+            "## Deployment",
+            f"- champion_gate_enabled: {report.get('deployment', {}).get('champion_gate_enabled')}",
+            f"- promoted: {report.get('deployment', {}).get('promoted')}",
+            f"- reason: {report.get('deployment', {}).get('reason')}",
         ]
     )
 
@@ -116,6 +129,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--dl-batch-size", type=int, default=128)
     parser.add_argument("--dl-lr", type=float, default=1e-3)
     parser.add_argument("--dl-patience", type=int, default=4)
+    parser.add_argument("--tcn-channels", type=int, default=64)
+    parser.add_argument("--tcn-dropout", type=float, default=0.2)
+    parser.add_argument("--disable-model-diversity", action="store_true")
 
     parser.add_argument("--threshold-objective", choices=["f1", "pnl"], default="pnl")
     parser.add_argument("--threshold-fee-rate", type=float, default=0.001)
@@ -185,7 +201,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--min-size-fraction", type=float, default=0.10)
     parser.add_argument("--disable-meta-filter", action="store_true")
     parser.add_argument("--meta-min-confidence", type=float, default=0.55)
+    parser.add_argument("--execution-ledger-file", type=str, default="outputs/agent/execution_ledger.jsonl")
     parser.add_argument("--drift-threshold", type=float, default=0.55)
+    parser.add_argument("--disable-return-models", action="store_true")
     parser.add_argument("--allow-trade-under-drift", action="store_true")
     parser.add_argument("--disable-microstructure-filter", action="store_true")
     parser.add_argument("--orderbook-depth", type=int, default=25)
@@ -209,6 +227,9 @@ def _parse_args() -> argparse.Namespace:
 
     parser.add_argument("--gate-min-wf-oos-return", type=float, default=0.0)
     parser.add_argument("--gate-min-backtest-pnl", type=float, default=0.0)
+    parser.add_argument("--enable-champion-gate", action="store_true")
+    parser.add_argument("--champion-dir", type=str, default="models/champion")
+    parser.add_argument("--champion-min-improvement", type=float, default=0.01)
     parser.add_argument("--run-monitor", action="store_true", help="Start periodic monitor after cycle")
     parser.add_argument("--monitor-poll-seconds", type=int, default=300)
     parser.add_argument(
@@ -246,6 +267,12 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = _parse_args()
+    if args.tcn_channels <= 0:
+        raise ValueError("--tcn-channels must be > 0")
+    if not (0.0 <= args.tcn_dropout < 1.0):
+        raise ValueError("--tcn-dropout must be in [0,1)")
+    if args.champion_min_improvement < 0:
+        raise ValueError("--champion-min-improvement must be >= 0")
     repo_root = Path(__file__).resolve().parents[2]
 
     model_dir = Path(args.model_dir)
@@ -312,6 +339,10 @@ def main() -> None:
             str(args.dl_lr),
             "--dl-patience",
             str(args.wf_dl_patience),
+            "--tcn-channels",
+            str(args.tcn_channels),
+            "--tcn-dropout",
+            str(args.tcn_dropout),
             "--threshold-objective",
             args.threshold_objective,
             "--threshold-fee-rate",
@@ -327,6 +358,8 @@ def main() -> None:
         ]
         if args.wf_expanding_train:
             tune_args.append("--expanding-train")
+        if args.disable_model_diversity:
+            tune_args.append("--disable-model-diversity")
         _run_module(repo_root, "trading_ai.tune", tune_args)
 
         best_params_path = tune_dir / "best_params.json"
@@ -390,6 +423,10 @@ def main() -> None:
         str(args.dl_lr),
         "--dl-patience",
         str(args.dl_patience),
+        "--tcn-channels",
+        str(args.tcn_channels),
+        "--tcn-dropout",
+        str(args.tcn_dropout),
         "--threshold-objective",
         args.threshold_objective,
         "--threshold-fee-rate",
@@ -410,6 +447,8 @@ def main() -> None:
         str(args.regime_min_test_samples),
         "--meta-min-confidence",
         str(args.meta_min_confidence),
+        "--execution-ledger",
+        str(args.execution_ledger_file),
         "--drift-threshold",
         str(args.drift_threshold),
         "--output-dir",
@@ -419,6 +458,10 @@ def main() -> None:
         train_args.append("--disable-meta-filter")
     if args.enable_regime_models:
         train_args.append("--enable-regime-models")
+    if args.disable_model_diversity:
+        train_args.append("--disable-model-diversity")
+    if args.disable_return_models:
+        train_args.append("--disable-return-models")
     _run_module(repo_root, "trading_ai.train", train_args)
 
     walkforward_args = [
@@ -469,6 +512,10 @@ def main() -> None:
         str(args.dl_lr),
         "--dl-patience",
         str(args.wf_dl_patience),
+        "--tcn-channels",
+        str(args.tcn_channels),
+        "--tcn-dropout",
+        str(args.tcn_dropout),
         "--threshold-objective",
         args.threshold_objective,
         "--threshold-fee-rate",
@@ -486,6 +533,8 @@ def main() -> None:
     ]
     if args.wf_expanding_train:
         walkforward_args.append("--expanding-train")
+    if args.disable_model_diversity:
+        walkforward_args.append("--disable-model-diversity")
     _run_module(repo_root, "trading_ai.walkforward", walkforward_args)
 
     train_config = _load_json(model_dir / "config.json")
@@ -691,6 +740,72 @@ def main() -> None:
         recommended_notional = 0.0
         max_loss_if_stop = 0.0
 
+    score_summary = compute_candidate_score(
+        walkforward_summary=walkforward_summary,
+        backtest_summary=backtest_summary,
+        advice=advice,
+    )
+    deployment: Dict[str, object] = {
+        "champion_gate_enabled": bool(args.enable_champion_gate),
+        "promoted": False,
+        "candidate_score": float(score_summary.get("score", 0.0)),
+        "champion_score": None,
+        "reason": "champion gate disabled",
+        "artifact": None,
+    }
+    if args.enable_champion_gate:
+        champion_dir = Path(args.champion_dir)
+        champion_meta = load_champion_metadata(champion_dir)
+        champion_score = None
+        if isinstance(champion_meta, dict):
+            champion_score = champion_meta.get("score_summary", {}).get("score")
+            if champion_score is not None:
+                try:
+                    champion_score = float(champion_score)
+                except Exception:
+                    champion_score = None
+        promote = should_promote_candidate(
+            candidate_score=float(score_summary.get("score", 0.0)),
+            champion_score=champion_score,
+            min_improvement=float(args.champion_min_improvement),
+            gates_passed=bool(all_gates_ok),
+        )
+        deployment["champion_score"] = champion_score
+        if promote:
+            champion_payload = {
+                "run_time_utc": datetime.now(timezone.utc).isoformat(),
+                "score_summary": score_summary,
+                "gates": gates,
+                "walkforward_summary": walkforward_summary,
+                "backtest_summary": backtest_summary,
+                "advice": {
+                    "action": advice.get("action"),
+                    "order_action": advice.get("order_action"),
+                    "decision_reason": advice.get("decision_reason"),
+                    "expected_net_return_selected": advice.get("expected_net_return_selected"),
+                },
+                "source_model_dir": str(model_dir.resolve()),
+            }
+            artifact_path = promote_candidate_artifacts(
+                model_dir=model_dir,
+                champion_dir=champion_dir,
+                metadata=champion_payload,
+            )
+            deployment["promoted"] = True
+            deployment["artifact"] = str(artifact_path.resolve())
+            deployment["reason"] = "candidate promoted to champion"
+        else:
+            if not all_gates_ok:
+                deployment["reason"] = "candidate failed risk gates"
+            elif champion_score is None:
+                deployment["reason"] = "no champion score found and promotion blocked"
+            else:
+                deployment["reason"] = (
+                    f"candidate score {float(score_summary.get('score', 0.0)):.6f} < "
+                    f"champion score + min improvement "
+                    f"{float(champion_score + args.champion_min_improvement):.6f}"
+                )
+
     run_time_utc = datetime.now(timezone.utc).isoformat()
     report = {
         "run_time_utc": run_time_utc,
@@ -722,6 +837,7 @@ def main() -> None:
             "advice_next_event_name": advice.get("next_event_name"),
             "tuning_enabled": bool(tuning_info.get("enabled", False)),
             "tuning_best_score": tuning_info.get("best_score"),
+            "candidate_score": score_summary.get("score"),
         },
         "recommendation": {
             "order_action": final_action,
@@ -729,6 +845,8 @@ def main() -> None:
             "recommended_notional_eur": recommended_notional,
             "max_loss_if_stop_eur": max_loss_if_stop,
         },
+        "score_summary": score_summary,
+        "deployment": deployment,
         "artifacts": {
             "train_config": str((model_dir / "config.json").resolve()),
             "train_metrics": str((model_dir / "metrics.json").resolve()),
@@ -736,6 +854,7 @@ def main() -> None:
             "backtest_summary": str(backtest_summary_path.resolve()),
             "advice": str(advice_path.resolve()),
             "tuning_best_params": tuning_info.get("artifact"),
+            "champion_metadata": deployment.get("artifact"),
         },
     }
 
@@ -836,6 +955,8 @@ def main() -> None:
             str(args.monitor_log_file),
             "--state-file",
             str(args.monitor_state_file),
+            "--execution-ledger-file",
+            str(args.execution_ledger_file),
             "--feedback-delay-runs",
             str(args.monitor_feedback_delay_runs),
             "--feedback-history-size",

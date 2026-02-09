@@ -8,7 +8,7 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
-from trading_ai.models import DeepShortModel, MLShortModel, build_sequences
+from trading_ai.models import DeepShortModel, DeepTemporalCNNModel, MLShortModel, TreeShortModel, build_sequences
 from trading_ai.multi_timeframe import (
     build_multi_timeframe_features,
     load_candle_frames,
@@ -76,30 +76,58 @@ def _predict_direction(
     seq_x: np.ndarray,
     seq_rows: np.ndarray,
     ml_model: MLShortModel,
+    tree_model: Optional[TreeShortModel],
     deep_model: DeepShortModel,
+    tcn_model: Optional[DeepTemporalCNNModel],
     w_dl: float,
     w_ml: float,
     calibrator,
     mc_samples: int,
 ) -> dict:
-    p_ml_all = ml_model.predict_proba(x)
-    p_dl_seq = deep_model.predict_proba(seq_x)
-    dl_by_row = {int(r): float(p) for r, p in zip(seq_rows, p_dl_seq)}
+    p_ml_lr_all = ml_model.predict_proba(x)
+    if tree_model is not None:
+        p_ml_tree_all = tree_model.predict_proba(x)
+        p_ml_all = 0.5 * (p_ml_lr_all + p_ml_tree_all)
+    else:
+        p_ml_tree_all = p_ml_lr_all
+        p_ml_all = p_ml_lr_all
+
+    p_dl_lstm_seq = deep_model.predict_proba(seq_x)
+    dl_by_row = {int(r): float(p) for r, p in zip(seq_rows, p_dl_lstm_seq)}
+    if tcn_model is not None:
+        p_dl_tcn_seq = tcn_model.predict_proba(seq_x)
+        tcn_by_row = {int(r): float(p) for r, p in zip(seq_rows, p_dl_tcn_seq)}
+    else:
+        tcn_by_row = {}
 
     if mc_samples > 0:
-        p_dl_mc_mean, p_dl_mc_std = deep_model.predict_proba_mc(seq_x, n_samples=mc_samples)
+        _, p_dl_mc_std = deep_model.predict_proba_mc(seq_x, n_samples=mc_samples)
         dl_mc_std_by_row = {int(r): float(s) for r, s in zip(seq_rows, p_dl_mc_std)}
+        if tcn_model is not None:
+            _, p_tcn_mc_std = tcn_model.predict_proba_mc(seq_x, n_samples=mc_samples)
+            tcn_mc_std_by_row = {int(r): float(s) for r, s in zip(seq_rows, p_tcn_mc_std)}
+        else:
+            tcn_mc_std_by_row = {}
     else:
         dl_mc_std_by_row = {}
+        tcn_mc_std_by_row = {}
 
     records = []
     for row_idx in range(len(x)):
         if row_idx not in dl_by_row:
             continue
         p_ml = float(p_ml_all[row_idx])
-        p_dl = float(dl_by_row[row_idx])
+        p_dl_lstm = float(dl_by_row[row_idx])
+        p_dl_tcn = float(tcn_by_row.get(row_idx, p_dl_lstm))
+        p_dl = 0.5 * (p_dl_lstm + p_dl_tcn) if tcn_model is not None else p_dl_lstm
         p_raw = float(w_dl * p_dl + w_ml * p_ml)
         p_cal = float(_apply_calibrator(calibrator, np.asarray([p_raw], dtype=float))[0])
+        if mc_samples > 0:
+            mc_std = float(dl_mc_std_by_row.get(row_idx, 0.0))
+            if tcn_model is not None:
+                mc_std = 0.5 * (mc_std + float(tcn_mc_std_by_row.get(row_idx, 0.0)))
+        else:
+            mc_std = 0.0
         records.append(
             {
                 "row_index": row_idx,
@@ -107,7 +135,7 @@ def _predict_direction(
                 "p_dl": p_dl,
                 "p_raw": p_raw,
                 "p_cal": p_cal,
-                "dl_mc_std": float(dl_mc_std_by_row.get(row_idx, 0.0)),
+                "dl_mc_std": float(mc_std),
             }
         )
 
@@ -128,7 +156,11 @@ def main() -> None:
     model_files = config.get("model_files", {})
 
     short_ml_path = model_dir / (model_files.get("short_ml") or "ml_model.joblib")
+    short_tree_name = model_files.get("short_tree")
+    short_tree_path = model_dir / str(short_tree_name) if short_tree_name else None
     short_dl_path = model_dir / (model_files.get("short_deep") or "deep_model.pt")
+    short_tcn_name = model_files.get("short_tcn")
+    short_tcn_path = model_dir / str(short_tcn_name) if short_tcn_name else None
     if not short_ml_path.exists() or not short_dl_path.exists():
         short_ml_path = model_dir / "ml_model.joblib"
         short_dl_path = model_dir / "deep_model.pt"
@@ -137,7 +169,11 @@ def main() -> None:
         raise FileNotFoundError("Missing short model artifacts")
 
     long_ml_path = model_dir / (model_files.get("long_ml") or "long_ml_model.joblib")
+    long_tree_name = model_files.get("long_tree")
+    long_tree_path = model_dir / str(long_tree_name) if long_tree_name else None
     long_dl_path = model_dir / (model_files.get("long_deep") or "long_deep_model.pt")
+    long_tcn_name = model_files.get("long_tcn")
+    long_tcn_path = model_dir / str(long_tcn_name) if long_tcn_name else None
     long_available = long_ml_path.exists() and long_dl_path.exists()
 
     short_calibrator = _load_calibrator(model_dir, model_files.get("short_calibrator"))
@@ -193,7 +229,13 @@ def main() -> None:
     seq_x, _, seq_rows = build_sequences(x, dummy_y, seq_len=seq_len)
 
     short_ml_model = MLShortModel.load(str(short_ml_path))
+    short_tree_model = TreeShortModel.load(str(short_tree_path)) if short_tree_path is not None and short_tree_path.exists() else None
     short_deep_model = DeepShortModel.load(str(short_dl_path))
+    short_tcn_model = (
+        DeepTemporalCNNModel.load(str(short_tcn_path))
+        if short_tcn_path is not None and short_tcn_path.exists()
+        else None
+    )
 
     short_w_dl, short_w_ml = _direction_weights(config, "short")
     short_pred = _predict_direction(
@@ -201,7 +243,9 @@ def main() -> None:
         seq_x=seq_x,
         seq_rows=seq_rows,
         ml_model=short_ml_model,
+        tree_model=short_tree_model,
         deep_model=short_deep_model,
+        tcn_model=short_tcn_model,
         w_dl=short_w_dl,
         w_ml=short_w_ml,
         calibrator=short_calibrator,
@@ -210,14 +254,22 @@ def main() -> None:
 
     if long_available:
         long_ml_model = MLShortModel.load(str(long_ml_path))
+        long_tree_model = TreeShortModel.load(str(long_tree_path)) if long_tree_path is not None and long_tree_path.exists() else None
         long_deep_model = DeepShortModel.load(str(long_dl_path))
+        long_tcn_model = (
+            DeepTemporalCNNModel.load(str(long_tcn_path))
+            if long_tcn_path is not None and long_tcn_path.exists()
+            else None
+        )
         long_w_dl, long_w_ml = _direction_weights(config, "long")
         long_pred = _predict_direction(
             x=x,
             seq_x=seq_x,
             seq_rows=seq_rows,
             ml_model=long_ml_model,
+            tree_model=long_tree_model,
             deep_model=long_deep_model,
+            tcn_model=long_tcn_model,
             w_dl=long_w_dl,
             w_ml=long_w_ml,
             calibrator=long_calibrator,

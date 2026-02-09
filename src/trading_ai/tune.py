@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import itertools
 import json
+import math
 import os
 import random
 import subprocess
@@ -74,6 +75,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--dl-batch-size", type=int, default=128)
     parser.add_argument("--dl-lr", type=float, default=1e-3)
     parser.add_argument("--dl-patience", type=int, default=3)
+    parser.add_argument("--tcn-channels", type=int, default=64)
+    parser.add_argument("--tcn-dropout", type=float, default=0.2)
+    parser.add_argument("--disable-model-diversity", action="store_true")
 
     parser.add_argument("--threshold-objective", choices=["f1", "pnl"], default="pnl")
     parser.add_argument("--threshold-fee-rate", type=float, default=0.001)
@@ -81,6 +85,16 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--calibration-method", choices=["none", "isotonic"], default="isotonic")
 
     parser.add_argument("--min-signals", type=int, default=15)
+    parser.add_argument("--score-weight-return", type=float, default=1.00)
+    parser.add_argument("--score-weight-auc", type=float, default=0.04)
+    parser.add_argument("--score-weight-drawdown", type=float, default=0.60)
+    parser.add_argument("--score-weight-volatility", type=float, default=0.20)
+    parser.add_argument("--score-weight-turnover", type=float, default=0.05)
+    parser.add_argument("--score-weight-profit-factor", type=float, default=0.08)
+    parser.add_argument("--score-weight-sharpe", type=float, default=0.04)
+    parser.add_argument("--min-profit-factor", type=float, default=1.0)
+    parser.add_argument("--max-drawdown", type=float, default=0.30)
+    parser.add_argument("--penalty-insufficient-signals", type=float, default=0.005)
     parser.add_argument("--output-dir", type=str, default="models/tune")
     return parser.parse_args()
 
@@ -99,15 +113,40 @@ def _python_env() -> Dict[str, str]:
     return env
 
 
-def _score_summary(summary: Dict[str, object], min_signals: int) -> float:
+def _score_summary(summary: Dict[str, object], args: argparse.Namespace) -> float:
     total_ret = float(summary.get("oos_total_signal_net_return", 0.0) or 0.0)
     signal_count = int(summary.get("oos_signal_count", 0) or 0)
     auc_short = float(summary.get("mean_test_auc_short") or 0.5)
     auc_long = float(summary.get("mean_test_auc_long") or 0.5)
 
-    score = total_ret + 0.02 * (auc_short - 0.5) + 0.02 * (auc_long - 0.5)
-    if signal_count < min_signals:
-        score -= 0.005 * float(min_signals - signal_count)
+    max_drawdown = float(summary.get("oos_max_drawdown", 0.0) or 0.0)
+    volatility = float(summary.get("oos_return_volatility", 0.0) or 0.0)
+    turnover = float(summary.get("oos_turnover_ratio", 0.0) or 0.0)
+    profit_factor = float(summary.get("oos_profit_factor", 0.0) or 0.0)
+    sharpe = float(summary.get("oos_sharpe_proxy", 0.0) or 0.0)
+    if math.isinf(profit_factor):
+        profit_factor = 3.0
+
+    auc_component = (auc_short - 0.5) + (auc_long - 0.5)
+    pf_component = max(0.0, min(3.0, profit_factor)) / 3.0
+    sharpe_component = math.tanh(sharpe / 4.0)
+
+    score = 0.0
+    score += float(args.score_weight_return) * total_ret
+    score += float(args.score_weight_auc) * auc_component
+    score += float(args.score_weight_profit_factor) * pf_component
+    score += float(args.score_weight_sharpe) * sharpe_component
+    score -= float(args.score_weight_drawdown) * max_drawdown
+    score -= float(args.score_weight_volatility) * volatility
+    score -= float(args.score_weight_turnover) * turnover
+
+    if signal_count < int(args.min_signals):
+        score -= float(args.penalty_insufficient_signals) * float(int(args.min_signals) - signal_count)
+    if profit_factor < float(args.min_profit_factor):
+        score -= 0.20 * float(args.min_profit_factor - profit_factor)
+    if max_drawdown > float(args.max_drawdown):
+        score -= 0.60 * float(max_drawdown - float(args.max_drawdown))
+
     return float(score)
 
 
@@ -161,6 +200,10 @@ def _trial_cmd(args: argparse.Namespace, trial_dir: Path, params: Dict[str, floa
         str(args.dl_lr),
         "--dl-patience",
         str(args.dl_patience),
+        "--tcn-channels",
+        str(args.tcn_channels),
+        "--tcn-dropout",
+        str(args.tcn_dropout),
         "--threshold-objective",
         str(args.threshold_objective),
         "--threshold-fee-rate",
@@ -178,6 +221,8 @@ def _trial_cmd(args: argparse.Namespace, trial_dir: Path, params: Dict[str, floa
     ]
     if args.expanding_train:
         cmd.append("--expanding-train")
+    if args.disable_model_diversity:
+        cmd.append("--disable-model-diversity")
     return cmd
 
 
@@ -189,6 +234,14 @@ def main() -> None:
         raise ValueError("--purge-bars and --embargo-bars must be >= 0")
     if args.min_signals < 0:
         raise ValueError("--min-signals must be >= 0")
+    if args.min_profit_factor < 0:
+        raise ValueError("--min-profit-factor must be >= 0")
+    if not (0 < args.max_drawdown < 1):
+        raise ValueError("--max-drawdown must be in (0,1)")
+    if args.tcn_channels <= 0:
+        raise ValueError("--tcn-channels must be > 0")
+    if not (0.0 <= args.tcn_dropout < 1.0):
+        raise ValueError("--tcn-dropout must be in [0,1)")
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -255,7 +308,7 @@ def main() -> None:
             if not summary_path.exists():
                 raise FileNotFoundError(f"missing summary: {summary_path}")
             summary = json.loads(summary_path.read_text(encoding="utf-8"))
-            score = _score_summary(summary, min_signals=int(args.min_signals))
+            score = _score_summary(summary, args)
             run_info.update(
                 {
                     "status": "ok",

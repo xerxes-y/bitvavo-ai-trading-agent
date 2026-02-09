@@ -14,8 +14,13 @@ Practical crypto signal system for Bitvavo with:
 - Risk governor cooldown (drawdown/loss-streak kill switch)
 - Purged + embargo walk-forward validation (less leakage)
 - Auto hyperparameter tuner (search by OOS return)
+- Risk-aware multi-objective tuner (return + drawdown + volatility + turnover + profit factor)
 - Regime-specialist model router (`trend_up`, `trend_down`, `high_vol`, `range`)
+- Learned regime classifier (ML router input, heuristic fallback)
 - Fee/slippage-aware decisions and backtesting with latency/partial-fill/impact model
+- Quantile return models (mean + q10/q50/q90 tail-risk estimates)
+- Model diversity stack (LR + Tree + LSTM + Temporal CNN)
+- Champion/challenger deployment gate for safer promotion
 
 Important:
 - No strategy can guarantee profit.
@@ -90,6 +95,26 @@ Important:
 15. Regime router
 - Optional specialist models per market regime.
 - Advice/monitor auto-selects specialist models and reports `model_regime_used`.
+
+16. Learned regime detector
+- Trains a multi-class regime classifier from features (`trend_up`, `trend_down`, `high_vol`, `range`).
+- Advice uses learned regime when confidence is good, otherwise falls back to heuristic regime.
+
+17. Quantile return forecaster
+- Trains return models for short/long to estimate `mean`, `q10`, `q50`, `q90`.
+- Advice blocks trades when tail-risk (`q10`) is too negative.
+
+18. Model diversity ensemble
+- Adds `RandomForest` (tabular diversity) and `Temporal CNN` (sequence diversity).
+- Final probability now blends classical and deep families before thresholding.
+
+19. Execution ledger feedback
+- Monitor writes settled real outcomes to an execution ledger JSONL.
+- Train can consume this ledger to strengthen the meta-filter on real outcomes.
+
+20. Champion/challenger promotion
+- Agent computes a candidate score from walk-forward/backtest/advice metrics.
+- Optional champion gate promotes only when score improves and risk gates pass.
 
 ## How One Full Cycle Works
 
@@ -193,6 +218,8 @@ python3 main.py \
   --enable-regime-models \
   --auto-tune \
   --tune-trials 12 \
+  --enable-champion-gate \
+  --champion-dir models/champion \
   --entry-latency-bars 1 \
   --exit-latency-bars 1 \
   --max-uncertainty 0.45
@@ -236,6 +263,7 @@ PYTHONPATH=src python3 -m trading_ai.monitor \
   --max-consecutive-losses 4 \
   --cooldown-runs 6 \
   --state-file outputs/agent/monitor_state.json \
+  --execution-ledger-file outputs/agent/execution_ledger.jsonl \
   --auto-retrain \
   --drift-persist-runs 3 \
   --retrain-cooldown-runs 24 \
