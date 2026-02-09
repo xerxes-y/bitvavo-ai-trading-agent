@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+models/
+outputs/
+sample_ohlcv.csv
+.DS_Store

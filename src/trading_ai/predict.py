@@ -1,0 +1,300 @@
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+import pandas as pd
+
+from trading_ai.models import DeepShortModel, MLShortModel, build_sequences
+from trading_ai.multi_timeframe import (
+    build_multi_timeframe_features,
+    load_candle_frames,
+    parse_aux_intervals,
+)
+
+try:
+    import joblib
+except Exception:  # pragma: no cover - fallback if unavailable
+    joblib = None
+
+
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Predict latest short/long probabilities")
+
+    parser.add_argument("--model-dir", type=str, default="models")
+
+    src = parser.add_mutually_exclusive_group(required=True)
+    src.add_argument("--csv", type=str, help="Path to local OHLCV CSV")
+    src.add_argument("--market", type=str, help="Bitvavo market, e.g. BTC-EUR")
+
+    parser.add_argument("--interval", type=str, default="5m")
+    parser.add_argument("--limit", type=int, default=600)
+    parser.add_argument(
+        "--aux-intervals",
+        type=str,
+        default=None,
+        help="Optional auxiliary intervals override. Defaults to config multi-timeframes.",
+    )
+
+    parser.add_argument("--short-threshold", type=float, default=None)
+    parser.add_argument("--long-threshold", type=float, default=None)
+    parser.add_argument("--mc-samples", type=int, default=0, help="If >0, estimate deep uncertainty via MC-dropout")
+    parser.add_argument("--save-csv", type=str, default=None, help="Optional path to save full prediction table")
+    return parser.parse_args()
+
+
+def _load_calibrator(model_dir: Path, filename: Optional[str]):
+    if not filename:
+        return None
+    if joblib is None:
+        return None
+    path = model_dir / filename
+    if not path.exists():
+        return None
+    return joblib.load(path)
+
+
+def _apply_calibrator(calibrator, p: np.ndarray) -> np.ndarray:
+    if calibrator is None:
+        return p.astype(float)
+    return np.asarray(calibrator.transform(p.astype(float)), dtype=float)
+
+
+def _direction_weights(config: dict, direction: str) -> tuple[float, float]:
+    if direction in config and isinstance(config[direction], dict):
+        d = config[direction]
+        if "ensemble_dl_weight" in d and "ensemble_ml_weight" in d:
+            return float(d["ensemble_dl_weight"]), float(d["ensemble_ml_weight"])
+    return float(config.get("ensemble_dl_weight", 0.5)), float(config.get("ensemble_ml_weight", 0.5))
+
+
+def _predict_direction(
+    x: np.ndarray,
+    seq_x: np.ndarray,
+    seq_rows: np.ndarray,
+    ml_model: MLShortModel,
+    deep_model: DeepShortModel,
+    w_dl: float,
+    w_ml: float,
+    calibrator,
+    mc_samples: int,
+) -> dict:
+    p_ml_all = ml_model.predict_proba(x)
+    p_dl_seq = deep_model.predict_proba(seq_x)
+    dl_by_row = {int(r): float(p) for r, p in zip(seq_rows, p_dl_seq)}
+
+    if mc_samples > 0:
+        p_dl_mc_mean, p_dl_mc_std = deep_model.predict_proba_mc(seq_x, n_samples=mc_samples)
+        dl_mc_std_by_row = {int(r): float(s) for r, s in zip(seq_rows, p_dl_mc_std)}
+    else:
+        dl_mc_std_by_row = {}
+
+    records = []
+    for row_idx in range(len(x)):
+        if row_idx not in dl_by_row:
+            continue
+        p_ml = float(p_ml_all[row_idx])
+        p_dl = float(dl_by_row[row_idx])
+        p_raw = float(w_dl * p_dl + w_ml * p_ml)
+        p_cal = float(_apply_calibrator(calibrator, np.asarray([p_raw], dtype=float))[0])
+        records.append(
+            {
+                "row_index": row_idx,
+                "p_ml": p_ml,
+                "p_dl": p_dl,
+                "p_raw": p_raw,
+                "p_cal": p_cal,
+                "dl_mc_std": float(dl_mc_std_by_row.get(row_idx, 0.0)),
+            }
+        )
+
+    return {r["row_index"]: r for r in records}
+
+
+def main() -> None:
+    args = _parse_args()
+
+    model_dir = Path(args.model_dir)
+    cfg_path = model_dir / "config.json"
+    if not cfg_path.exists():
+        raise FileNotFoundError(f"Missing config: {cfg_path}")
+
+    with cfg_path.open("r", encoding="utf-8") as f:
+        config = json.load(f)
+
+    model_files = config.get("model_files", {})
+
+    short_ml_path = model_dir / (model_files.get("short_ml") or "ml_model.joblib")
+    short_dl_path = model_dir / (model_files.get("short_deep") or "deep_model.pt")
+    if not short_ml_path.exists() or not short_dl_path.exists():
+        short_ml_path = model_dir / "ml_model.joblib"
+        short_dl_path = model_dir / "deep_model.pt"
+
+    if not short_ml_path.exists() or not short_dl_path.exists():
+        raise FileNotFoundError("Missing short model artifacts")
+
+    long_ml_path = model_dir / (model_files.get("long_ml") or "long_ml_model.joblib")
+    long_dl_path = model_dir / (model_files.get("long_deep") or "long_deep_model.pt")
+    long_available = long_ml_path.exists() and long_dl_path.exists()
+
+    short_calibrator = _load_calibrator(model_dir, model_files.get("short_calibrator"))
+    long_calibrator = _load_calibrator(model_dir, model_files.get("long_calibrator"))
+
+    feature_cols = config["feature_cols"]
+    seq_len = int(config["seq_len"])
+    short_threshold = (
+        float(args.short_threshold)
+        if args.short_threshold is not None
+        else float(config.get("short", {}).get("enter_threshold", config.get("enter_threshold", 0.6)))
+    )
+    long_threshold = (
+        float(args.long_threshold)
+        if args.long_threshold is not None
+        else float(config.get("long", {}).get("enter_threshold", max(0.05, min(0.95, 1.0 - short_threshold))))
+    )
+
+    mtf_cfg = config.get("multi_timeframes", {}) if isinstance(config.get("multi_timeframes"), dict) else {}
+    base_interval = str(mtf_cfg.get("base_interval", args.interval))
+    default_aux = mtf_cfg.get("aux_intervals_used", [])
+    if isinstance(default_aux, list):
+        default_aux_raw = ",".join(str(v) for v in default_aux)
+    else:
+        default_aux_raw = str(default_aux or "")
+
+    aux_raw = args.aux_intervals if args.aux_intervals is not None else default_aux_raw
+    aux_intervals = parse_aux_intervals(aux_raw, base_interval)
+
+    candle_frames = load_candle_frames(
+        csv_path=args.csv,
+        market=args.market,
+        base_interval=base_interval,
+        aux_intervals=aux_intervals,
+        base_limit=args.limit,
+    )
+    feat_df, _, aux_used = build_multi_timeframe_features(
+        candle_frames,
+        base_interval=base_interval,
+    )
+
+    missing = [c for c in feature_cols if c not in feat_df.columns]
+    if missing:
+        raise ValueError(f"Missing features at prediction time: {missing}")
+
+    work = feat_df[["timestamp", "close", *feature_cols]].copy().dropna().reset_index(drop=True)
+    if len(work) < seq_len:
+        raise ValueError(f"Not enough rows after feature prep ({len(work)}). Need at least seq_len={seq_len}")
+
+    x = work[feature_cols].to_numpy(dtype=np.float32)
+
+    dummy_y = np.zeros(len(x), dtype=np.float32)
+    seq_x, _, seq_rows = build_sequences(x, dummy_y, seq_len=seq_len)
+
+    short_ml_model = MLShortModel.load(str(short_ml_path))
+    short_deep_model = DeepShortModel.load(str(short_dl_path))
+
+    short_w_dl, short_w_ml = _direction_weights(config, "short")
+    short_pred = _predict_direction(
+        x=x,
+        seq_x=seq_x,
+        seq_rows=seq_rows,
+        ml_model=short_ml_model,
+        deep_model=short_deep_model,
+        w_dl=short_w_dl,
+        w_ml=short_w_ml,
+        calibrator=short_calibrator,
+        mc_samples=args.mc_samples,
+    )
+
+    if long_available:
+        long_ml_model = MLShortModel.load(str(long_ml_path))
+        long_deep_model = DeepShortModel.load(str(long_dl_path))
+        long_w_dl, long_w_ml = _direction_weights(config, "long")
+        long_pred = _predict_direction(
+            x=x,
+            seq_x=seq_x,
+            seq_rows=seq_rows,
+            ml_model=long_ml_model,
+            deep_model=long_deep_model,
+            w_dl=long_w_dl,
+            w_ml=long_w_ml,
+            calibrator=long_calibrator,
+            mc_samples=args.mc_samples,
+        )
+    else:
+        long_pred = {}
+
+    records = []
+    for row_idx in range(len(work)):
+        if row_idx not in short_pred:
+            continue
+        s = short_pred[row_idx]
+        if row_idx in long_pred:
+            l = long_pred[row_idx]
+            p_long = float(l["p_cal"])
+            long_std = float(l["dl_mc_std"])
+        else:
+            p_long = float(np.clip(1.0 - s["p_cal"], 0.0, 1.0))
+            long_std = float(s["dl_mc_std"])
+
+        p_short = float(s["p_cal"])
+
+        short_signal = int(p_short >= short_threshold)
+        long_signal = int(p_long >= long_threshold)
+
+        action = "hold"
+        if short_signal and long_signal:
+            short_edge = p_short - short_threshold
+            long_edge = p_long - long_threshold
+            action = "short" if short_edge >= long_edge else "long"
+        elif short_signal:
+            action = "short"
+        elif long_signal:
+            action = "long"
+
+        records.append(
+            {
+                "timestamp": str(work.loc[row_idx, "timestamp"]),
+                "close": float(work.loc[row_idx, "close"]),
+                "p_short": p_short,
+                "p_long": p_long,
+                "short_threshold": short_threshold,
+                "long_threshold": long_threshold,
+                "short_signal": short_signal,
+                "long_signal": long_signal,
+                "action": action,
+                "short_dl_mc_std": float(s["dl_mc_std"]),
+                "long_dl_mc_std": long_std,
+            }
+        )
+
+    if not records:
+        raise RuntimeError("No rows produced with both ML and DL predictions")
+
+    out = pd.DataFrame(records)
+
+    if args.save_csv:
+        save_path = Path(args.save_csv)
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        out.to_csv(save_path, index=False)
+        print(f"Saved predictions to {save_path}")
+
+    last = out.iloc[-1]
+    print("Latest signal")
+    print(f"timestamp: {last['timestamp']}")
+    print(f"close: {last['close']:.4f}")
+    print(f"p_short: {last['p_short']:.4f}")
+    print(f"p_long: {last['p_long']:.4f}")
+    print(f"short_threshold: {last['short_threshold']:.4f}")
+    print(f"long_threshold: {last['long_threshold']:.4f}")
+    print(f"aux_timeframes_used: {aux_used if aux_used else 'none'}")
+    print(f"action: {last['action']}")
+    if args.mc_samples > 0:
+        print(f"short_dl_mc_std: {last['short_dl_mc_std']:.6f}")
+        print(f"long_dl_mc_std: {last['long_dl_mc_std']:.6f}")
+
+
+if __name__ == "__main__":
+    main()
