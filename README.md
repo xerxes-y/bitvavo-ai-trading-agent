@@ -92,6 +92,57 @@ This is the exact model hierarchy used in the agent.
 - Auto-retrain can trigger after persistent drift.
 - Champion/challenger gate controls promotion of new models.
 
+## What We Predict From Data (Plain Language)
+
+This system does **not** mainly try to guess an exact future Bitcoin price.
+It tries to answer a trading question:
+
+- If we open a trade now, is **short** likely to be profitable after costs?
+- If we open a trade now, is **long** likely to be profitable after costs?
+- If neither side is strong enough, we should **hold**.
+
+### What data goes in
+
+- Price candles (`open/high/low/close/volume`) from one or more timeframes.
+- Engineered features (returns, volatility, momentum, trend, multi-timeframe context).
+- Optional live context at decision time:
+  - order book / trade flow
+  - macro event calendar + crypto news risk
+
+### What labels are used during training
+
+The model learns from historical outcomes using one of two target styles:
+
+1. `direction` target  
+Label = 1 if price moved enough in the chosen direction over horizon.
+
+2. `pnl_utility` target (recommended)  
+Label = 1 only if the trade would have had positive edge **after**:
+- fees
+- slippage
+- short borrow/funding cost (for short side)
+
+So in `pnl_utility`, we train directly for tradable edge, not only direction accuracy.
+
+### What the model outputs
+
+For each new timestamp, it produces:
+
+- `p_short`: probability short setup is valid
+- `p_long`: probability long setup is valid
+- expected return stats (`mean`, `q10`, `q50`, `q90`)
+- uncertainty stats (MC-dropout, disagreement, conformal interval)
+
+Then gates decide:
+- `sell` (short)
+- `buy` (long)
+- `hold`
+
+### Why this is better than only price prediction
+
+- A pure price forecast can be directionally right but still lose money after costs.
+- This pipeline is built to optimize **net tradable outcome** and risk-filter bad setups.
+
 ## What We Implemented
 
 1. Dual-direction prediction
