@@ -51,6 +51,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--label-method", choices=["fixed", "triple_barrier"], default="triple_barrier")
     parser.add_argument("--drop-threshold", type=float, default=0.003)
     parser.add_argument("--rise-threshold", type=float, default=0.003)
+    parser.add_argument("--target-objective", choices=["direction", "pnl_utility"], default="pnl_utility")
+    parser.add_argument("--utility-target-margin", type=float, default=0.0)
+    parser.add_argument("--utility-borrow-rate-per-bar", type=float, default=0.0)
 
     parser.add_argument("--seq-len-grid", type=str, default="32,48,64")
     parser.add_argument("--tb-take-profit-grid", type=str, default="0.008,0.01,0.012")
@@ -166,6 +169,12 @@ def _trial_cmd(args: argparse.Namespace, trial_dir: Path, params: Dict[str, floa
         str(args.horizon_bars),
         "--label-method",
         str(args.label_method),
+        "--target-objective",
+        str(args.target_objective),
+        "--utility-target-margin",
+        str(args.utility_target_margin),
+        "--utility-borrow-rate-per-bar",
+        str(args.utility_borrow_rate_per_bar),
         "--drop-threshold",
         str(args.drop_threshold),
         "--rise-threshold",

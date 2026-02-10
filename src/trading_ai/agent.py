@@ -74,6 +74,7 @@ def _write_markdown(path: Path, report: Dict) -> None:
             f"- backtest_total_pnl: {report['metrics'].get('backtest_total_pnl')}",
             f"- advice_expected_net_return_selected: {report['metrics'].get('advice_expected_net_return_selected')}",
             f"- advice_uncertainty_score: {report['metrics'].get('advice_uncertainty_score')}",
+            f"- advice_conformal_blocked: {report['metrics'].get('advice_conformal_blocked')}",
             f"- advice_meta_trade_probability: {report['metrics'].get('advice_meta_trade_probability')}",
             f"- advice_drift_score: {report['metrics'].get('advice_drift_score')}",
             f"- advice_orderbook_imbalance: {report['metrics'].get('advice_orderbook_imbalance')}",
@@ -117,6 +118,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--label-method", choices=["fixed", "triple_barrier"], default="triple_barrier")
     parser.add_argument("--drop-threshold", type=float, default=0.003)
     parser.add_argument("--rise-threshold", type=float, default=0.003)
+    parser.add_argument("--target-objective", choices=["direction", "pnl_utility"], default="pnl_utility")
+    parser.add_argument("--utility-target-margin", type=float, default=0.0)
+    parser.add_argument("--utility-borrow-rate-per-bar", type=float, default=0.0)
     parser.add_argument("--tb-take-profit", type=float, default=0.01)
     parser.add_argument("--tb-stop-loss", type=float, default=0.01)
     parser.add_argument("--multi-horizon-multipliers", type=str, default="1,2,4")
@@ -137,6 +141,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--threshold-fee-rate", type=float, default=0.001)
     parser.add_argument("--threshold-min-trades", type=int, default=20)
     parser.add_argument("--calibration-method", choices=["none", "isotonic"], default="isotonic")
+    parser.add_argument("--conformal-alpha", type=float, default=0.10)
+    parser.add_argument("--disable-conformal-gate", action="store_true")
+    parser.add_argument("--disable-meta-stacker", action="store_true")
     parser.add_argument("--enable-regime-models", action="store_true")
     parser.add_argument("--regime-min-train-samples", type=int, default=250)
     parser.add_argument("--regime-min-val-samples", type=int, default=80)
@@ -297,6 +304,12 @@ def main() -> None:
             str(args.horizon_bars),
             "--label-method",
             str(args.label_method),
+            "--target-objective",
+            str(args.target_objective),
+            "--utility-target-margin",
+            str(args.utility_target_margin),
+            "--utility-borrow-rate-per-bar",
+            str(args.utility_borrow_rate_per_bar),
             "--drop-threshold",
             str(args.drop_threshold),
             "--rise-threshold",
@@ -397,6 +410,12 @@ def main() -> None:
         str(args.horizon_bars),
         "--label-method",
         str(args.label_method),
+        "--target-objective",
+        str(args.target_objective),
+        "--utility-target-margin",
+        str(args.utility_target_margin),
+        "--utility-borrow-rate-per-bar",
+        str(args.utility_borrow_rate_per_bar),
         "--drop-threshold",
         str(args.drop_threshold),
         "--rise-threshold",
@@ -435,6 +454,8 @@ def main() -> None:
         str(args.threshold_min_trades),
         "--calibration-method",
         args.calibration_method,
+        "--conformal-alpha",
+        str(args.conformal_alpha),
         "--regime-vol-window",
         str(args.regime_vol_window),
         "--regime-trend-window",
@@ -456,6 +477,10 @@ def main() -> None:
     ]
     if args.disable_meta_filter:
         train_args.append("--disable-meta-filter")
+    if args.disable_conformal_gate:
+        train_args.append("--disable-conformal-gate")
+    if args.disable_meta_stacker:
+        train_args.append("--disable-meta-stacker")
     if args.enable_regime_models:
         train_args.append("--enable-regime-models")
     if args.disable_model_diversity:
@@ -476,6 +501,12 @@ def main() -> None:
         str(args.horizon_bars),
         "--label-method",
         str(args.label_method),
+        "--target-objective",
+        str(args.target_objective),
+        "--utility-target-margin",
+        str(args.utility_target_margin),
+        "--utility-borrow-rate-per-bar",
+        str(args.utility_borrow_rate_per_bar),
         "--drop-threshold",
         str(args.drop_threshold),
         "--rise-threshold",
@@ -695,6 +726,8 @@ def main() -> None:
     ]
     if args.disable_meta_filter:
         advice_args.append("--disable-meta-filter")
+    if args.disable_conformal_gate:
+        advice_args.append("--disable-conformal-gate")
     if args.allow_trade_under_drift:
         advice_args.append("--allow-trade-under-drift")
     if args.disable_microstructure_filter:
@@ -719,6 +752,7 @@ def main() -> None:
         "advice_has_trade": advice.get("order_action") in {"buy", "sell"},
         "advice_edge_positive": advice.get("expected_net_return_selected", 0.0) > 0,
         "advice_uncertainty_ok": advice.get("uncertainty_score", 1.0) <= args.max_uncertainty,
+        "advice_conformal_ok": not bool(advice.get("conformal_blocked", False)),
         "advice_meta_ok": bool(advice.get("meta_trade_allowed", True)),
         "advice_drift_ok": bool(args.allow_trade_under_drift) or (not bool(advice.get("drift_flag", False))),
         "advice_micro_ok": not bool(advice.get("microstructure_blocked", False)),
@@ -828,6 +862,7 @@ def main() -> None:
             "advice_short_probability": advice.get("short_probability"),
             "advice_long_probability": advice.get("long_probability"),
             "advice_uncertainty_score": advice.get("uncertainty_score"),
+            "advice_conformal_blocked": advice.get("conformal_blocked"),
             "advice_meta_trade_probability": advice.get("meta_trade_probability"),
             "advice_drift_score": advice.get("drift_score"),
             "advice_drift_flag": advice.get("drift_flag"),
@@ -982,6 +1017,8 @@ def main() -> None:
         ]
         if args.disable_meta_filter:
             monitor_args.append("--disable-meta-filter")
+        if args.disable_conformal_gate:
+            monitor_args.append("--disable-conformal-gate")
         if args.allow_trade_under_drift:
             monitor_args.append("--allow-trade-under-drift")
         if args.disable_microstructure_filter:

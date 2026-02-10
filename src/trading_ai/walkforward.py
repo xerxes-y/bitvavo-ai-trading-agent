@@ -169,6 +169,24 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--tb-take-profit", type=float, default=0.01)
     parser.add_argument("--tb-stop-loss", type=float, default=0.01)
     parser.add_argument("--multi-horizon-multipliers", type=str, default="1,2,4")
+    parser.add_argument(
+        "--target-objective",
+        choices=["direction", "pnl_utility"],
+        default="pnl_utility",
+        help="Direction labels or fee-aware utility labels",
+    )
+    parser.add_argument(
+        "--utility-target-margin",
+        type=float,
+        default=0.0,
+        help="Minimum net utility required for positive utility target",
+    )
+    parser.add_argument(
+        "--utility-borrow-rate-per-bar",
+        type=float,
+        default=0.0,
+        help="Short borrow/funding cost fraction charged per bar in utility target",
+    )
     parser.add_argument("--seq-len", type=int, default=48)
 
     parser.add_argument("--train-size", type=int, default=3000)
@@ -490,6 +508,8 @@ def _combine_fold_predictions(
     short_df: pd.DataFrame,
     long_df: pd.DataFrame,
     fee_rate: float,
+    borrow_rate_per_bar: float,
+    horizon_bars: int,
     min_direction_separation: float,
     min_horizon_consensus: float,
 ) -> Tuple[pd.DataFrame, Dict[str, float]]:
@@ -567,9 +587,21 @@ def _combine_fold_predictions(
 
         if action == "short":
             realized_dir = float(row["tb_ret_short"]) if np.isfinite(row["tb_ret_short"]) else -float(row["fwd_ret"])
-            base_ret = realized_dir - 2.0 * fee_rate
+            base_ret = realized_dir - 2.0 * fee_rate - (borrow_rate_per_bar * horizon_bars)
             horizon_rets = [
-                -float(row[c]) - 2.0 * fee_rate
+                (
+                    -float(row[c])
+                    - 2.0 * fee_rate
+                    - (
+                        borrow_rate_per_bar
+                        * horizon_bars
+                        * (
+                            float(c.replace("fwd_ret_h", ""))
+                            if c.startswith("fwd_ret_h") and c.replace("fwd_ret_h", "").isdigit()
+                            else 1.0
+                        )
+                    )
+                )
                 for c in fwd_cols
                 if np.isfinite(row[c])
             ]
@@ -758,11 +790,25 @@ def main() -> None:
         tb_ret_long = fwd_ret
 
     work = feat_df[["timestamp", "close", "volume", *feature_cols]].copy()
-    work["target_short"] = short_target
-    work["target_long"] = long_target
+    work["target_short_direction"] = short_target
+    work["target_long_direction"] = long_target
     work["fwd_ret"] = fwd_ret
     work["tb_ret_short"] = tb_ret_short
     work["tb_ret_long"] = tb_ret_long
+    if args.target_objective == "pnl_utility":
+        short_net = (
+            pd.to_numeric(work["tb_ret_short"], errors="coerce")
+            - 2.0 * float(args.threshold_fee_rate)
+            - float(args.utility_borrow_rate_per_bar) * float(args.horizon_bars)
+        )
+        long_net = pd.to_numeric(work["tb_ret_long"], errors="coerce") - 2.0 * float(args.threshold_fee_rate)
+        work["target_short_utility"] = short_net
+        work["target_long_utility"] = long_net
+        work["target_short"] = (short_net >= float(args.utility_target_margin)).astype(float)
+        work["target_long"] = (long_net >= float(args.utility_target_margin)).astype(float)
+    else:
+        work["target_short"] = work["target_short_direction"]
+        work["target_long"] = work["target_long_direction"]
     work = work.dropna().reset_index(drop=True)
 
     for m in multipliers:
@@ -853,6 +899,8 @@ def main() -> None:
                 short_preds,
                 long_preds,
                 fee_rate=args.threshold_fee_rate,
+                borrow_rate_per_bar=args.utility_borrow_rate_per_bar,
+                horizon_bars=args.horizon_bars,
                 min_direction_separation=args.min_direction_separation,
                 min_horizon_consensus=args.min_horizon_consensus,
             )
@@ -911,6 +959,9 @@ def main() -> None:
             "seq_len": args.seq_len,
             "horizon_bars": args.horizon_bars,
             "label_method": args.label_method,
+            "target_objective": args.target_objective,
+            "utility_target_margin": args.utility_target_margin,
+            "utility_borrow_rate_per_bar": args.utility_borrow_rate_per_bar,
             "drop_threshold": args.drop_threshold,
             "rise_threshold": args.rise_threshold,
             "tb_take_profit": args.tb_take_profit,
@@ -968,6 +1019,7 @@ def main() -> None:
     print("Walk-forward complete")
     print(f"Successful folds: {len(fold_metrics)} / {len(bounds)}")
     print(f"Label method: {args.label_method}")
+    print(f"Target objective: {args.target_objective}")
     print(f"Aux intervals used: {aux_intervals_used if aux_intervals_used else 'none'}")
     print(f"Mean test AUC short: {summary['mean_test_auc_short']}")
     print(f"Mean test AUC long: {summary['mean_test_auc_long']}")

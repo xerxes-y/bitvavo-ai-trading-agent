@@ -54,6 +54,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--min-horizon-consensus", type=float, default=0.67)
     parser.add_argument("--min-size-fraction", type=float, default=0.10)
     parser.add_argument("--disable-meta-filter", action="store_true")
+    parser.add_argument("--disable-conformal-gate", action="store_true")
     parser.add_argument("--meta-min-confidence", type=float, default=None)
     parser.add_argument("--drift-threshold", type=float, default=None)
     parser.add_argument("--allow-trade-under-drift", action="store_true")
@@ -148,6 +149,7 @@ def _to_advice_namespace(args: argparse.Namespace) -> argparse.Namespace:
         dynamic_sizing=True,
         min_size_fraction=args.min_size_fraction,
         disable_meta_filter=args.disable_meta_filter,
+        disable_conformal_gate=args.disable_conformal_gate,
         meta_min_confidence=args.meta_min_confidence,
         drift_threshold=args.drift_threshold,
         allow_trade_under_drift=args.allow_trade_under_drift,
@@ -559,8 +561,16 @@ def _trigger_retrain(args: argparse.Namespace) -> Dict[str, object]:
     aux_raw = args.aux_intervals if args.aux_intervals is not None else aux_raw_default
 
     threshold_objective = str(cfg.get("threshold_objective", "pnl"))
+    target_objective = str(cfg.get("target_objective", "pnl_utility"))
+    utility_target_margin = float(cfg.get("utility_target_margin", 0.0))
+    utility_borrow_rate_per_bar = float(cfg.get("utility_borrow_rate_per_bar", 0.0))
     threshold_fee_rate = float(cfg.get("threshold_fee_rate", args.fee_rate))
     calibration_method = str(cfg.get("calibration_method", "isotonic"))
+    conformal_cfg = cfg.get("conformal", {}) if isinstance(cfg.get("conformal"), dict) else {}
+    conformal_enabled_cfg = bool(conformal_cfg.get("enabled", True))
+    conformal_alpha = float(conformal_cfg.get("alpha", 0.10))
+    stacker_cfg = cfg.get("stacker", {}) if isinstance(cfg.get("stacker"), dict) else {}
+    stacker_enabled_cfg = bool(stacker_cfg.get("enabled", True))
     model_div_cfg = cfg.get("model_diversity", {}) if isinstance(cfg.get("model_diversity"), dict) else {}
     diversity_enabled = bool(model_div_cfg.get("enabled", True))
     tcn_channels = int(model_div_cfg.get("tcn_channels", 64))
@@ -588,6 +598,12 @@ def _trigger_retrain(args: argparse.Namespace) -> Dict[str, object]:
         str(horizon_bars),
         "--label-method",
         label_method,
+        "--target-objective",
+        target_objective,
+        "--utility-target-margin",
+        str(utility_target_margin),
+        "--utility-borrow-rate-per-bar",
+        str(utility_borrow_rate_per_bar),
         "--drop-threshold",
         str(drop_threshold),
         "--rise-threshold",
@@ -618,6 +634,8 @@ def _trigger_retrain(args: argparse.Namespace) -> Dict[str, object]:
         str(threshold_fee_rate),
         "--calibration-method",
         calibration_method,
+        "--conformal-alpha",
+        str(conformal_alpha),
         "--execution-ledger",
         str(args.execution_ledger_file),
         "--regime-vol-window",
@@ -631,6 +649,10 @@ def _trigger_retrain(args: argparse.Namespace) -> Dict[str, object]:
         cmd.extend(["--aux-intervals", aux_raw])
     if args.disable_meta_filter:
         cmd.append("--disable-meta-filter")
+    if args.disable_conformal_gate or (not conformal_enabled_cfg):
+        cmd.append("--disable-conformal-gate")
+    if not stacker_enabled_cfg:
+        cmd.append("--disable-meta-stacker")
     if not diversity_enabled:
         cmd.append("--disable-model-diversity")
     if not return_models_enabled:

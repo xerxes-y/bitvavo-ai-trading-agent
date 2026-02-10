@@ -213,6 +213,153 @@ META_FEATURE_COLS = [
     "action_is_short",
 ]
 
+STACKER_FEATURE_COLS = [
+    "p_ml",
+    "p_dl",
+    "p_base",
+    "p_ml_lr",
+    "p_ml_tree",
+    "p_dl_lstm",
+    "p_dl_tcn",
+    "gap_ml_tree",
+    "gap_dl_tcn",
+    "gap_base_ml",
+    "gap_base_dl",
+]
+
+
+def _build_stacker_features(
+    *,
+    p_ml: np.ndarray,
+    p_dl: np.ndarray,
+    p_base: np.ndarray,
+    p_ml_lr: np.ndarray,
+    p_ml_tree: np.ndarray,
+    p_dl_lstm: np.ndarray,
+    p_dl_tcn: np.ndarray,
+) -> np.ndarray:
+    gap_ml_tree = np.abs(p_ml_lr - p_ml_tree)
+    gap_dl_tcn = np.abs(p_dl_lstm - p_dl_tcn)
+    gap_base_ml = np.abs(p_base - p_ml)
+    gap_base_dl = np.abs(p_base - p_dl)
+    return np.column_stack(
+        [
+            p_ml,
+            p_dl,
+            p_base,
+            p_ml_lr,
+            p_ml_tree,
+            p_dl_lstm,
+            p_dl_tcn,
+            gap_ml_tree,
+            gap_dl_tcn,
+            gap_base_ml,
+            gap_base_dl,
+        ]
+    )
+
+
+def _fit_direction_stacker(
+    *,
+    y_val: np.ndarray,
+    y_test: np.ndarray,
+    p_ml_val: np.ndarray,
+    p_dl_val: np.ndarray,
+    p_base_val: np.ndarray,
+    p_ml_lr_val: np.ndarray,
+    p_ml_tree_val: np.ndarray,
+    p_dl_lstm_val: np.ndarray,
+    p_dl_tcn_val: np.ndarray,
+    p_ml_test: np.ndarray,
+    p_dl_test: np.ndarray,
+    p_base_test: np.ndarray,
+    p_ml_lr_test: np.ndarray,
+    p_ml_tree_test: np.ndarray,
+    p_dl_lstm_test: np.ndarray,
+    p_dl_tcn_test: np.ndarray,
+) -> Dict[str, object]:
+    out: Dict[str, object] = {
+        "enabled": False,
+        "reason": "disabled",
+        "model": None,
+        "feature_cols": list(STACKER_FEATURE_COLS),
+        "val_prob": p_base_val.astype(float),
+        "test_prob": p_base_test.astype(float),
+        "metrics": {},
+    }
+
+    if len(y_val) < 120:
+        out["reason"] = "insufficient_validation_samples"
+        return out
+    if len(np.unique(y_val.astype(int))) < 2:
+        out["reason"] = "validation_one_class"
+        return out
+
+    x_val = _build_stacker_features(
+        p_ml=p_ml_val,
+        p_dl=p_dl_val,
+        p_base=p_base_val,
+        p_ml_lr=p_ml_lr_val,
+        p_ml_tree=p_ml_tree_val,
+        p_dl_lstm=p_dl_lstm_val,
+        p_dl_tcn=p_dl_tcn_val,
+    )
+    x_test = _build_stacker_features(
+        p_ml=p_ml_test,
+        p_dl=p_dl_test,
+        p_base=p_base_test,
+        p_ml_lr=p_ml_lr_test,
+        p_ml_tree=p_ml_tree_test,
+        p_dl_lstm=p_dl_lstm_test,
+        p_dl_tcn=p_dl_tcn_test,
+    )
+    if not np.isfinite(x_val).all() or not np.isfinite(x_test).all():
+        out["reason"] = "non_finite_features"
+        return out
+
+    model = Pipeline(
+        steps=[
+            ("scaler", StandardScaler()),
+            (
+                "clf",
+                LogisticRegression(
+                    max_iter=1200,
+                    class_weight="balanced",
+                    C=1.0,
+                    solver="lbfgs",
+                ),
+            ),
+        ]
+    )
+    model.fit(x_val, y_val.astype(int))
+    val_prob = model.predict_proba(x_val)[:, 1].astype(float)
+    test_prob = model.predict_proba(x_test)[:, 1].astype(float)
+
+    out["enabled"] = True
+    out["reason"] = "ok"
+    out["model"] = model
+    out["val_prob"] = val_prob
+    out["test_prob"] = test_prob
+    out["metrics"] = {
+        "val_auc": _safe_auc(y_val.astype(int), val_prob),
+        "test_auc": _safe_auc(y_test.astype(int), test_prob),
+        "val_logloss": _safe_log_loss(y_val.astype(int), val_prob),
+        "test_logloss": _safe_log_loss(y_test.astype(int), test_prob),
+    }
+    return out
+
+
+def _fit_conformal_quantile(y_true: np.ndarray, y_prob: np.ndarray, alpha: float) -> Optional[float]:
+    if len(y_true) < 40:
+        return None
+    if not (0.0 < float(alpha) < 1.0):
+        return None
+    scores = np.abs(y_true.astype(float) - y_prob.astype(float))
+    if not np.isfinite(scores).all():
+        return None
+    q = float(np.quantile(scores, 1.0 - float(alpha)))
+    return float(np.clip(q, 0.0, 1.0))
+
 
 def _pick_candidate_action(
     p_short: float,
@@ -547,10 +694,12 @@ def _train_regime_specialists(
         short_tree_path = output_dir / f"short_tree_model_regime_{regime_name}.joblib"
         short_dl_path = output_dir / f"short_deep_model_regime_{regime_name}.pt"
         short_tcn_path = output_dir / f"short_tcn_model_regime_{regime_name}.pt"
+        short_stacker_path = output_dir / f"short_stacker_model_regime_{regime_name}.joblib"
         long_ml_path = output_dir / f"long_ml_model_regime_{regime_name}.joblib"
         long_tree_path = output_dir / f"long_tree_model_regime_{regime_name}.joblib"
         long_dl_path = output_dir / f"long_deep_model_regime_{regime_name}.pt"
         long_tcn_path = output_dir / f"long_tcn_model_regime_{regime_name}.pt"
+        long_stacker_path = output_dir / f"long_stacker_model_regime_{regime_name}.joblib"
         short_cal_path = output_dir / f"short_calibrator_regime_{regime_name}.joblib"
         long_cal_path = output_dir / f"long_calibrator_regime_{regime_name}.joblib"
 
@@ -566,6 +715,10 @@ def _train_regime_specialists(
             long_res["tree_model"].save(str(long_tree_path))
         if long_res.get("tcn_model") is not None:
             long_res["tcn_model"].save(str(long_tcn_path))
+        if short_res.get("stacker_model") is not None:
+            joblib.dump(short_res["stacker_model"], short_stacker_path)
+        if long_res.get("stacker_model") is not None:
+            joblib.dump(long_res["stacker_model"], long_stacker_path)
 
         if short_res["calibrator"] is not None:
             joblib.dump(short_res["calibrator"], short_cal_path)
@@ -581,12 +734,26 @@ def _train_regime_specialists(
                 "short_tree": short_tree_path.name if short_res.get("tree_model") is not None else None,
                 "short_deep": short_dl_path.name,
                 "short_tcn": short_tcn_path.name if short_res.get("tcn_model") is not None else None,
+                "short_stacker": short_stacker_path.name if short_res.get("stacker_model") is not None else None,
                 "short_calibrator": short_cal_path.name if short_res["calibrator"] is not None else None,
                 "long_ml": long_ml_path.name,
                 "long_tree": long_tree_path.name if long_res.get("tree_model") is not None else None,
                 "long_deep": long_dl_path.name,
                 "long_tcn": long_tcn_path.name if long_res.get("tcn_model") is not None else None,
+                "long_stacker": long_stacker_path.name if long_res.get("stacker_model") is not None else None,
                 "long_calibrator": long_cal_path.name if long_res["calibrator"] is not None else None,
+            },
+            "conformal": {
+                "short_quantile": (
+                    float(short_res.get("conformal_quantile"))
+                    if short_res.get("conformal_quantile") is not None
+                    else None
+                ),
+                "long_quantile": (
+                    float(long_res.get("conformal_quantile"))
+                    if long_res.get("conformal_quantile") is not None
+                    else None
+                ),
             },
         }
         router_metrics["trained_regimes"].append(regime_name)
@@ -604,9 +771,13 @@ def _merge_directional_predictions(short_df: pd.DataFrame, long_df: pd.DataFrame
         "p_ml_long",
         "p_dl_long",
         "p_ensemble_raw_long",
+        "p_ensemble_base_long",
+        "p_stacker_long",
         "p_ensemble_long",
         "enter_threshold_long",
     ]
+    optional_cols = ["p_ensemble_base_long", "p_stacker_long"]
+    long_keep_cols = [c for c in long_keep_cols if c in long_df.columns or c not in optional_cols]
     if "tb_ret_long" in long_df.columns:
         long_keep_cols.append("tb_ret_long")
 
@@ -618,6 +789,10 @@ def _merge_directional_predictions(short_df: pd.DataFrame, long_df: pd.DataFrame
     merged["p_ml_long"] = merged["p_ml_long"].fillna(1.0 - merged["p_ml_short"])
     merged["p_dl_long"] = merged["p_dl_long"].fillna(1.0 - merged["p_dl_short"])
     merged["p_ensemble_raw_long"] = merged["p_ensemble_raw_long"].fillna(1.0 - merged["p_ensemble_raw_short"])
+    if "p_ensemble_base_long" in merged.columns:
+        merged["p_ensemble_base_long"] = merged["p_ensemble_base_long"].fillna(1.0 - merged.get("p_ensemble_base_short", merged["p_ensemble_short"]))
+    if "p_stacker_long" in merged.columns:
+        merged["p_stacker_long"] = merged["p_stacker_long"].fillna(1.0 - merged.get("p_stacker_short", merged["p_ensemble_short"]))
     merged["p_ensemble_long"] = merged["p_ensemble_long"].fillna(1.0 - merged["p_ensemble_short"])
     merged["enter_threshold_long"] = merged["enter_threshold_long"].fillna(merged["enter_threshold_short"])
     merged["target_long"] = merged["target_long"].fillna(0).astype(int)
@@ -694,9 +869,35 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--threshold-objective", choices=["f1", "pnl"], default="pnl")
     parser.add_argument("--threshold-fee-rate", type=float, default=0.001)
     parser.add_argument("--threshold-min-trades", type=int, default=20)
+    parser.add_argument(
+        "--target-objective",
+        choices=["direction", "pnl_utility"],
+        default="pnl_utility",
+        help="Training target objective: direction labels or fee-aware utility labels",
+    )
+    parser.add_argument(
+        "--utility-target-margin",
+        type=float,
+        default=0.0,
+        help="Minimum net utility required for positive class when --target-objective=pnl_utility",
+    )
+    parser.add_argument(
+        "--utility-borrow-rate-per-bar",
+        type=float,
+        default=0.0,
+        help="Borrow/funding cost per bar used in utility target for short labels",
+    )
+    parser.add_argument(
+        "--conformal-alpha",
+        type=float,
+        default=0.10,
+        help="Miscoverage rate for conformal uncertainty interval (smaller => wider interval)",
+    )
+    parser.add_argument("--disable-conformal-gate", action="store_true")
 
     parser.add_argument("--calibration-method", choices=["none", "isotonic"], default="isotonic")
     parser.add_argument("--disable-meta-filter", action="store_true")
+    parser.add_argument("--disable-meta-stacker", action="store_true")
     parser.add_argument("--meta-min-confidence", type=float, default=0.55)
     parser.add_argument("--meta-target-min-return", type=float, default=0.0)
     parser.add_argument("--execution-ledger", type=str, default=None)
@@ -842,16 +1043,6 @@ def _train_directional_model(
     calibrator = _fit_calibrator(y_val, p_ens_val_raw, method=args.calibration_method)
     p_ens_val = _apply_calibrator(calibrator, p_ens_val_raw)
 
-    threshold_f1, best_f1 = _find_best_threshold_by_f1(y_val, p_ens_val)
-    threshold_pnl, pnl_stats = _find_best_threshold_by_pnl(
-        p_ens_val,
-        fwd_ret_val,
-        fee_rate=args.threshold_fee_rate,
-        min_trades=args.threshold_min_trades,
-        direction=direction,
-    )
-    enter_threshold = threshold_pnl if args.threshold_objective == "pnl" else threshold_f1
-
     p_ml_test = p_ml_all[test_rows]
     p_tree_test = p_tree_all[test_rows]
     p_classical_test = 0.5 * (p_ml_test + p_tree_test) if tree_model is not None else p_ml_test
@@ -868,18 +1059,68 @@ def _train_directional_model(
     p_ens_test = _apply_calibrator(calibrator, p_ens_test_raw)
     y_test = y[test_rows]
 
+    stacker_result: Dict[str, object] = {
+        "enabled": False,
+        "reason": "disabled_by_flag",
+        "model": None,
+        "feature_cols": list(STACKER_FEATURE_COLS),
+        "val_prob": p_ens_val.astype(float),
+        "test_prob": p_ens_test.astype(float),
+        "metrics": {},
+    }
+    if not bool(getattr(args, "disable_meta_stacker", False)):
+        stacker_result = _fit_direction_stacker(
+            y_val=y_val.astype(int),
+            y_test=y_test.astype(int),
+            p_ml_val=p_classical_val.astype(float),
+            p_dl_val=p_deep_val.astype(float),
+            p_base_val=p_ens_val.astype(float),
+            p_ml_lr_val=p_ml_val.astype(float),
+            p_ml_tree_val=p_tree_val.astype(float),
+            p_dl_lstm_val=p_dl_lstm_val.astype(float),
+            p_dl_tcn_val=p_dl_tcn_val.astype(float),
+            p_ml_test=p_classical_test.astype(float),
+            p_dl_test=p_deep_test.astype(float),
+            p_base_test=p_ens_test.astype(float),
+            p_ml_lr_test=p_ml_test.astype(float),
+            p_ml_tree_test=p_tree_test.astype(float),
+            p_dl_lstm_test=p_dl_lstm_test.astype(float),
+            p_dl_tcn_test=p_dl_tcn_test.astype(float),
+        )
+
+    p_final_val = np.asarray(stacker_result.get("val_prob", p_ens_val), dtype=float)
+    p_final_test = np.asarray(stacker_result.get("test_prob", p_ens_test), dtype=float)
+
+    threshold_f1, best_f1 = _find_best_threshold_by_f1(y_val, p_final_val)
+    threshold_pnl, pnl_stats = _find_best_threshold_by_pnl(
+        p_final_val,
+        fwd_ret_val,
+        fee_rate=args.threshold_fee_rate,
+        min_trades=args.threshold_min_trades,
+        direction=direction,
+    )
+    enter_threshold = threshold_pnl if args.threshold_objective == "pnl" else threshold_f1
+
+    conformal_quantile = None
+    if not bool(getattr(args, "disable_conformal_gate", False)):
+        conformal_quantile = _fit_conformal_quantile(
+            y_true=y_val.astype(int),
+            y_prob=p_final_val.astype(float),
+            alpha=float(getattr(args, "conformal_alpha", 0.10)),
+        )
+
     metrics = {
         "validation": {
             "logloss_raw": float(val_logloss_raw),
-            "logloss": _safe_log_loss(y_val, p_ens_val),
-            "auc": _safe_auc(y_val, p_ens_val),
+            "logloss": _safe_log_loss(y_val, p_final_val),
+            "auc": _safe_auc(y_val, p_final_val),
             "best_f1": float(best_f1),
-            **_metrics_at_threshold(y_val, p_ens_val, enter_threshold),
+            **_metrics_at_threshold(y_val, p_final_val, enter_threshold),
         },
         "test": {
-            "logloss": _safe_log_loss(y_test, p_ens_test),
-            "auc": _safe_auc(y_test, p_ens_test),
-            **_metrics_at_threshold(y_test, p_ens_test, enter_threshold),
+            "logloss": _safe_log_loss(y_test, p_final_test),
+            "auc": _safe_auc(y_test, p_final_test),
+            **_metrics_at_threshold(y_test, p_final_test, enter_threshold),
         },
         "model": {
             "ensemble_dl_weight": float(ensemble_w),
@@ -892,10 +1133,18 @@ def _train_directional_model(
             "classical_tree_weight": 0.5 if tree_model is not None else 0.0,
             "deep_lstm_weight": 0.5 if tcn_model is not None else 1.0,
             "deep_tcn_weight": 0.5 if tcn_model is not None else 0.0,
+            "stacker_enabled": bool(stacker_result.get("enabled", False)),
+            "stacker_reason": str(stacker_result.get("reason", "disabled")),
         },
         "calibration": {
             "method": args.calibration_method,
             "enabled": bool(calibrator is not None),
+        },
+        "stacker": dict(stacker_result.get("metrics", {})),
+        "conformal": {
+            "enabled": bool(conformal_quantile is not None),
+            "alpha": float(getattr(args, "conformal_alpha", 0.10)),
+            "quantile": float(conformal_quantile) if conformal_quantile is not None else None,
         },
         "threshold_tuning": {
             "f1_threshold": float(threshold_f1),
@@ -929,7 +1178,9 @@ def _train_directional_model(
         "p_dl_lstm": p_dl_lstm_test.astype(float),
         "p_dl_tcn": p_dl_tcn_test.astype(float),
         "p_ensemble_raw": p_ens_test_raw.astype(float),
-        "p_ensemble": p_ens_test.astype(float),
+        "p_ensemble_base": p_ens_test.astype(float),
+        "p_stacker": p_final_test.astype(float),
+        "p_ensemble": p_final_test.astype(float),
         "enter_threshold": float(enter_threshold),
     }
     tb_col = f"tb_ret_{direction}"
@@ -954,7 +1205,9 @@ def _train_directional_model(
         "p_dl_lstm": p_dl_lstm_val.astype(float),
         "p_dl_tcn": p_dl_tcn_val.astype(float),
         "p_ensemble_raw": p_ens_val_raw.astype(float),
-        "p_ensemble": p_ens_val.astype(float),
+        "p_ensemble_base": p_ens_val.astype(float),
+        "p_stacker": p_final_val.astype(float),
+        "p_ensemble": p_final_val.astype(float),
         "enter_threshold": float(enter_threshold),
     }
     if tb_col in work.columns:
@@ -971,6 +1224,9 @@ def _train_directional_model(
         "deep_model": deep_model,
         "tcn_model": tcn_model,
         "calibrator": calibrator,
+        "stacker_model": stacker_result.get("model"),
+        "stacker_feature_cols": stacker_result.get("feature_cols", list(STACKER_FEATURE_COLS)),
+        "conformal_quantile": conformal_quantile,
         "metrics": metrics,
         "pred_val_df": pred_val_df,
         "pred_test_df": pred_test_df,
@@ -994,6 +1250,8 @@ def main() -> None:
         raise ValueError("--tcn-dropout must be in [0, 1)")
     if args.execution_ledger_max_rows <= 0:
         raise ValueError("--execution-ledger-max-rows must be > 0")
+    if not (0.0 <= args.conformal_alpha < 0.5):
+        raise ValueError("--conformal-alpha must be in [0, 0.5)")
     if args.regime_vol_window <= 0 or args.regime_trend_window <= 0:
         raise ValueError("--regime-vol-window and --regime-trend-window must be > 0")
 
@@ -1062,8 +1320,20 @@ def main() -> None:
             work[col] = work["close"].shift(-args.horizon_bars * m) / work["close"] - 1.0
 
     x = work[feature_cols].to_numpy(dtype=np.float32)
-    y_short = work["target_short"].to_numpy(dtype=np.float32)
-    y_long = work["target_long"].to_numpy(dtype=np.float32)
+    if args.target_objective == "pnl_utility":
+        short_net = (
+            pd.to_numeric(work["tb_ret_short"], errors="coerce")
+            - 2.0 * float(args.threshold_fee_rate)
+            - float(args.utility_borrow_rate_per_bar) * float(args.horizon_bars)
+        )
+        long_net = pd.to_numeric(work["tb_ret_long"], errors="coerce") - 2.0 * float(args.threshold_fee_rate)
+        y_short = (short_net >= float(args.utility_target_margin)).to_numpy(dtype=np.float32)
+        y_long = (long_net >= float(args.utility_target_margin)).to_numpy(dtype=np.float32)
+        work["target_short_utility"] = short_net.to_numpy(dtype=float)
+        work["target_long_utility"] = long_net.to_numpy(dtype=float)
+    else:
+        y_short = work["target_short"].to_numpy(dtype=np.float32)
+        y_long = work["target_long"].to_numpy(dtype=np.float32)
 
     n_rows = len(work)
     train_end, val_end = _split_bounds(n_rows, args.train_frac, args.val_frac)
@@ -1108,10 +1378,12 @@ def main() -> None:
     short_tree_path = output_dir / "short_tree_model.joblib"
     short_dl_path = output_dir / "short_deep_model.pt"
     short_tcn_path = output_dir / "short_tcn_model.pt"
+    short_stacker_path = output_dir / "short_stacker_model.joblib"
     long_ml_path = output_dir / "long_ml_model.joblib"
     long_tree_path = output_dir / "long_tree_model.joblib"
     long_dl_path = output_dir / "long_deep_model.pt"
     long_tcn_path = output_dir / "long_tcn_model.pt"
+    long_stacker_path = output_dir / "long_stacker_model.joblib"
     short_calib_path = output_dir / "short_calibrator.joblib"
     long_calib_path = output_dir / "long_calibrator.joblib"
 
@@ -1131,6 +1403,10 @@ def main() -> None:
         long_result["tree_model"].save(str(long_tree_path))
     if long_result.get("tcn_model") is not None:
         long_result["tcn_model"].save(str(long_tcn_path))
+    if short_result.get("stacker_model") is not None:
+        joblib.dump(short_result["stacker_model"], short_stacker_path)
+    if long_result.get("stacker_model") is not None:
+        joblib.dump(long_result["stacker_model"], long_stacker_path)
 
     short_result["ml_model"].save(str(legacy_ml_path))
     short_result["deep_model"].save(str(legacy_dl_path))
@@ -1146,6 +1422,8 @@ def main() -> None:
             "p_ml": "p_ml_short",
             "p_dl": "p_dl_short",
             "p_ensemble_raw": "p_ensemble_raw_short",
+            "p_ensemble_base": "p_ensemble_base_short",
+            "p_stacker": "p_stacker_short",
             "p_ensemble": "p_ensemble_short",
             "enter_threshold": "enter_threshold_short",
             "tb_ret": "tb_ret_short",
@@ -1157,6 +1435,8 @@ def main() -> None:
             "p_ml": "p_ml_long",
             "p_dl": "p_dl_long",
             "p_ensemble_raw": "p_ensemble_raw_long",
+            "p_ensemble_base": "p_ensemble_base_long",
+            "p_stacker": "p_stacker_long",
             "p_ensemble": "p_ensemble_long",
             "enter_threshold": "enter_threshold_long",
             "tb_ret": "tb_ret_long",
@@ -1169,6 +1449,8 @@ def main() -> None:
             "p_ml": "p_ml_short",
             "p_dl": "p_dl_short",
             "p_ensemble_raw": "p_ensemble_raw_short",
+            "p_ensemble_base": "p_ensemble_base_short",
+            "p_stacker": "p_stacker_short",
             "p_ensemble": "p_ensemble_short",
             "enter_threshold": "enter_threshold_short",
             "tb_ret": "tb_ret_short",
@@ -1180,6 +1462,8 @@ def main() -> None:
             "p_ml": "p_ml_long",
             "p_dl": "p_dl_long",
             "p_ensemble_raw": "p_ensemble_raw_long",
+            "p_ensemble_base": "p_ensemble_base_long",
+            "p_stacker": "p_stacker_long",
             "p_ensemble": "p_ensemble_long",
             "enter_threshold": "enter_threshold_long",
             "tb_ret": "tb_ret_long",
@@ -1209,10 +1493,14 @@ def main() -> None:
             "p_ml_short": merged["p_ml_short"],
             "p_dl_short": merged["p_dl_short"],
             "p_ensemble_raw_short": merged["p_ensemble_raw_short"],
+            "p_ensemble_base_short": merged.get("p_ensemble_base_short", merged["p_ensemble_short"]),
+            "p_stacker_short": merged.get("p_stacker_short", merged["p_ensemble_short"]),
             "p_ensemble_short": merged["p_ensemble_short"],
             "p_ml_long": merged["p_ml_long"],
             "p_dl_long": merged["p_dl_long"],
             "p_ensemble_raw_long": merged["p_ensemble_raw_long"],
+            "p_ensemble_base_long": merged.get("p_ensemble_base_long", merged["p_ensemble_long"]),
+            "p_stacker_long": merged.get("p_stacker_long", merged["p_ensemble_long"]),
             "p_ensemble_long": merged["p_ensemble_long"],
             "enter_threshold_short": merged["enter_threshold_short"],
             "enter_threshold_long": merged["enter_threshold_long"],
@@ -1362,6 +1650,9 @@ def main() -> None:
         "tb_take_profit": args.tb_take_profit,
         "tb_stop_loss": args.tb_stop_loss,
         "multi_horizon_multipliers": multipliers,
+        "target_objective": args.target_objective,
+        "utility_target_margin": args.utility_target_margin,
+        "utility_borrow_rate_per_bar": args.utility_borrow_rate_per_bar,
         "multi_timeframes": {
             "base_interval": args.interval,
             "aux_intervals_requested": aux_intervals_requested,
@@ -1375,6 +1666,26 @@ def main() -> None:
             "target_min_return": args.meta_target_min_return,
             "feature_cols": META_FEATURE_COLS,
             "reason": meta_result.get("reason", "disabled"),
+        },
+        "stacker": {
+            "enabled": bool(short_result.get("stacker_model") is not None and long_result.get("stacker_model") is not None),
+            "feature_cols": list(STACKER_FEATURE_COLS),
+            "short_enabled": bool(short_result.get("stacker_model") is not None),
+            "long_enabled": bool(long_result.get("stacker_model") is not None),
+        },
+        "conformal": {
+            "enabled": bool(not args.disable_conformal_gate),
+            "alpha": float(args.conformal_alpha),
+            "short_quantile": (
+                float(short_result.get("conformal_quantile"))
+                if short_result.get("conformal_quantile") is not None
+                else None
+            ),
+            "long_quantile": (
+                float(long_result.get("conformal_quantile"))
+                if long_result.get("conformal_quantile") is not None
+                else None
+            ),
         },
         "model_diversity": {
             "enabled": bool(not args.disable_model_diversity),
@@ -1415,11 +1726,13 @@ def main() -> None:
             "short_tree": short_tree_path.name if short_result.get("tree_model") is not None else None,
             "short_deep": short_dl_path.name,
             "short_tcn": short_tcn_path.name if short_result.get("tcn_model") is not None else None,
+            "short_stacker": short_stacker_path.name if short_result.get("stacker_model") is not None else None,
             "short_calibrator": short_calib_path.name if short_result["calibrator"] is not None else None,
             "long_ml": long_ml_path.name,
             "long_tree": long_tree_path.name if long_result.get("tree_model") is not None else None,
             "long_deep": long_dl_path.name,
             "long_tcn": long_tcn_path.name if long_result.get("tcn_model") is not None else None,
+            "long_stacker": long_stacker_path.name if long_result.get("stacker_model") is not None else None,
             "long_calibrator": long_calib_path.name if long_result["calibrator"] is not None else None,
             "meta_filter": meta_model_path.name if meta_enabled else None,
             "regime_classifier": regime_classifier_path.name if regime_classifier_enabled else None,
@@ -1448,6 +1761,9 @@ def main() -> None:
             "threshold_objective": args.threshold_objective,
             "threshold_fee_rate": args.threshold_fee_rate,
             "threshold_min_trades": args.threshold_min_trades,
+            "target_objective": args.target_objective,
+            "utility_target_margin": args.utility_target_margin,
+            "utility_borrow_rate_per_bar": args.utility_borrow_rate_per_bar,
             "calibration_method": args.calibration_method,
             "label_method": args.label_method,
             "tb_take_profit": args.tb_take_profit,
@@ -1459,6 +1775,8 @@ def main() -> None:
                 "aux_intervals_used": aux_intervals_used,
             },
             "meta_filter_enabled": meta_enabled,
+            "stacker_enabled": bool(short_result.get("stacker_model") is not None and long_result.get("stacker_model") is not None),
+            "conformal_enabled": bool(not args.disable_conformal_gate),
             "model_diversity_enabled": bool(not args.disable_model_diversity),
             "regime_router_enabled": bool(regime_router_cfg.get("enabled", False)),
             "regime_classifier_enabled": bool(regime_classifier_enabled),
@@ -1505,6 +1823,7 @@ def main() -> None:
         f"test[{split_info['test_start']}:{split_info['test_end']})"
     )
     print(f"Label method: {args.label_method}")
+    print(f"Target objective: {args.target_objective}")
     print(f"Multi-timeframe aux used: {aux_intervals_used if aux_intervals_used else 'none'}")
     print(
         "Short weights: "

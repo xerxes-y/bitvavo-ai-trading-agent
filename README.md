@@ -27,6 +27,71 @@ Important:
 - Always paper trade first.
 - Use strict risk limits.
 
+## Model Architecture (Level by Level)
+
+This is the exact model hierarchy used in the agent.
+
+### Level 0: Data + Feature Layer
+- Inputs:
+  - OHLCV candles from Bitvavo/CSV across multi-timeframes (`1m`, `5m`, `1h`).
+  - Optional live context: order book, trades, macro/news feeds.
+- Output:
+  - One synchronized feature matrix for all downstream models.
+
+### Level 1: Base Direction Models (Short and Long, trained separately)
+- Classical tabular branch:
+  - `LogisticRegression`
+  - `RandomForest` (model diversity)
+- Deep temporal branch:
+  - `LSTM`
+  - `Temporal CNN`
+- Output:
+  - Raw directional probabilities for short and long.
+
+### Level 2: Ensemble + Calibration + Meta-Stacker
+- Weighted blend combines classical and deep branches.
+- Isotonic calibration adjusts probability quality.
+- Strict stacker (logistic meta-model) uses base model outputs + disagreement features:
+  - `p_ml`, `p_dl`, `p_base`, branch gaps/disagreement.
+- Output:
+  - Final `p_short` and `p_long` used by signal logic.
+
+### Level 3: Utility + Return + Uncertainty Layer
+- Utility-aware targets can be used (`pnl_utility`):
+  - label is positive only when expected move clears fees/borrow.
+- Return models predict:
+  - mean + quantiles (`q10`, `q50`, `q90`) for short/long.
+- Uncertainty models:
+  - MC-dropout std + model disagreement.
+  - Conformal prediction interval gate around probabilities.
+- Output:
+  - Expected net edge and uncertainty bounds.
+
+### Level 4: Regime Layer
+- Regime classifier predicts: `trend_up`, `trend_down`, `high_vol`, `range`.
+- Optional regime-specialist models can replace base models for the active regime.
+- Regime-specific thresholds/risk multipliers are applied.
+
+### Level 5: Decision + Risk Gate Layer
+- Action candidate: `long`, `short`, or `hold` from probability + expected net edge.
+- Trade is blocked by any active gate:
+  - conformal gate
+  - tail-risk (`q10`) gate
+  - uncertainty/separation gate
+  - horizon-consensus gate
+  - meta-filter gate
+  - drift gate
+  - microstructure gate
+  - event/news risk gate
+- Position sizing is dynamic from edge, uncertainty, and regime risk.
+
+### Level 6: Feedback + Adaptation Layer
+- Monitor logs signal outcomes into execution ledger.
+- Adaptive thresholds tighten/loosen based on recent realized quality.
+- Risk governor can force cooldown on drawdown/loss streak.
+- Auto-retrain can trigger after persistent drift.
+- Champion/challenger gate controls promotion of new models.
+
 ## What We Implemented
 
 1. Dual-direction prediction
@@ -106,13 +171,17 @@ Important:
 
 18. Model diversity ensemble
 - Adds `RandomForest` (tabular diversity) and `Temporal CNN` (sequence diversity).
-- Final probability now blends classical and deep families before thresholding.
+- Final probability blends classical and deep families, then a meta-stacker refines it.
 
-19. Execution ledger feedback
+19. Conformal uncertainty gate
+- Builds calibrated uncertainty intervals around final probabilities.
+- Blocks trades when probability lower-bound does not clear threshold.
+
+20. Execution ledger feedback
 - Monitor writes settled real outcomes to an execution ledger JSONL.
 - Train can consume this ledger to strengthen the meta-filter on real outcomes.
 
-20. Champion/challenger promotion
+21. Champion/challenger promotion
 - Agent computes a candidate score from walk-forward/backtest/advice metrics.
 - Optional champion gate promotes only when score improves and risk gates pass.
 
@@ -130,32 +199,30 @@ Important:
 
 ```mermaid
 flowchart TD
-    A["Input Data: Bitvavo API or CSV"] --> B["Feature Engine (multi-timeframe + technical)"]
-    B --> C["Train Pipeline"]
-    C --> C1["Base Models (short + long)"]
-    C --> C2["Meta Filter Model"]
-    C --> C3["Regime Specialist Models (optional)"]
-    C --> C4["Model Artifacts + Config"]
+    L0["Level 0: Data + Multi-timeframe Features"] --> L1["Level 1: Base Models (LR/RF + LSTM/TCN)"]
+    L1 --> L2["Level 2: Ensemble + Calibration + Stacker"]
+    L2 --> L3["Level 3: Utility/Returns + Uncertainty/Conformal"]
+    L3 --> L4["Level 4: Regime Router (base or specialist)"]
+    L4 --> L5["Level 5: Decision + Risk Gates + Dynamic Sizing"]
+    L5 --> L6["Level 6: Signal + Monitor + Feedback"]
+    L6 --> L0
 
-    C4 --> D["Walk-Forward (purged + embargo)"]
-    C4 --> E["Backtest (fees/slippage/latency/impact)"]
-    C4 --> F["Advice Engine"]
-
-    G["Live Context: order book + trade flow + event/news"] --> F
-    F --> H["Signal: buy / sell / hold + size + reason"]
-    H --> I["Agent Report (JSON + MD)"]
+    X1["Live Context: Order Book + Trade Flow"] --> L5
+    X2["Live Context: Event/News API"] --> L5
+    L6 --> R1["Artifacts: reports, logs, execution ledger"]
 ```
 
 ```mermaid
 flowchart TD
-    M1["Monitor Loop (every N seconds)"] --> M2["Build Advice"]
-    M2 --> M3["Risk Gates (drift/meta/micro/event)"]
-    M3 --> M4["Adaptive Threshold Controller"]
-    M4 --> M5["Risk Governor (drawdown / loss streak cooldown)"]
-    M5 --> M6["Emit Signal + Log JSONL"]
-    M6 --> M7["Feedback Memory settles past signals"]
-    M7 --> M8["Auto-retrain trigger (optional)"]
-    M8 --> M1
+    A0["Per Direction (Short or Long)"] --> A1["Classical Branch: LR + RF"]
+    A0 --> A2["Deep Branch: LSTM + TCN"]
+    A1 --> A3["Weighted Ensemble"]
+    A2 --> A3
+    A3 --> A4["Isotonic Calibration"]
+    A4 --> A5["Meta-Stacker"]
+    A5 --> A6["Final Probability p(direction)"]
+    A6 --> A7["Conformal Interval + Threshold Check"]
+    A7 --> A8["Pass to Global Decision Layer"]
 ```
 
 ## How Many Processes Run?

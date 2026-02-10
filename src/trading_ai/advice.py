@@ -27,6 +27,21 @@ except Exception:  # pragma: no cover
     joblib = None
 
 
+STACKER_FEATURE_COLS_DEFAULT = [
+    "p_ml",
+    "p_dl",
+    "p_base",
+    "p_ml_lr",
+    "p_ml_tree",
+    "p_dl_lstm",
+    "p_dl_tcn",
+    "gap_ml_tree",
+    "gap_dl_tcn",
+    "gap_base_ml",
+    "gap_base_dl",
+]
+
+
 @dataclass
 class AdviceResult:
     timestamp: str
@@ -79,6 +94,15 @@ class AdviceResult:
     probability_gap: float
     uncertainty_score: float
     uncertainty_blocked: bool
+    conformal_enabled: bool
+    conformal_blocked: bool
+    conformal_alpha: float
+    conformal_quantile_short: float
+    conformal_quantile_long: float
+    conformal_short_lower: float
+    conformal_short_upper: float
+    conformal_long_lower: float
+    conformal_long_upper: float
     tail_risk_blocked: bool
     max_uncertainty: float
     min_direction_separation: float
@@ -174,6 +198,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--mc-samples", type=int, default=20)
     parser.add_argument("--max-uncertainty", type=float, default=0.45)
     parser.add_argument("--min-direction-separation", type=float, default=0.05)
+    parser.add_argument("--disable-conformal-gate", action="store_true")
 
     parser.add_argument(
         "--regime-vol-window",
@@ -320,6 +345,10 @@ def _load_models(model_dir: Path) -> Tuple[Dict, Dict[str, object]]:
         config = json.load(f)
 
     model_files = config.get("model_files", {})
+    stacker_cfg = config.get("stacker", {}) if isinstance(config.get("stacker"), dict) else {}
+    stacker_feature_cols = stacker_cfg.get("feature_cols", STACKER_FEATURE_COLS_DEFAULT)
+    if not isinstance(stacker_feature_cols, list) or not stacker_feature_cols:
+        stacker_feature_cols = list(STACKER_FEATURE_COLS_DEFAULT)
 
     short_ml = model_dir / (model_files.get("short_ml") or "ml_model.joblib")
     short_deep = model_dir / (model_files.get("short_deep") or "deep_model.pt")
@@ -352,6 +381,8 @@ def _load_models(model_dir: Path) -> Tuple[Dict, Dict[str, object]]:
         long_tcn = None
 
     meta_file = model_files.get("meta_filter")
+    short_stacker_file = model_files.get("short_stacker")
+    long_stacker_file = model_files.get("long_stacker")
     regime_classifier_cfg = config.get("regime_classifier", {}) if isinstance(config.get("regime_classifier"), dict) else {}
     regime_classifier_file = model_files.get("regime_classifier") or regime_classifier_cfg.get("model_file")
     return_short_file = model_files.get("return_model_short")
@@ -363,12 +394,15 @@ def _load_models(model_dir: Path) -> Tuple[Dict, Dict[str, object]]:
         "short_deep": DeepShortModel.load(str(short_deep)),
         "short_tcn": DeepTemporalCNNModel.load(str(short_tcn)) if short_tcn is not None else None,
         "short_calibrator": _load_calibrator(model_dir, model_files.get("short_calibrator")),
+        "short_stacker": _load_joblib_artifact(model_dir / str(short_stacker_file)) if short_stacker_file else None,
         "long_available": long_available,
         "long_ml": None,
         "long_tree": None,
         "long_deep": None,
         "long_tcn": None,
         "long_calibrator": None,
+        "long_stacker": None,
+        "stacker_feature_cols": [str(c) for c in stacker_feature_cols],
         "meta_filter": _load_joblib_artifact(model_dir / str(meta_file)) if meta_file else None,
         "regime_classifier": (
             _load_joblib_artifact(model_dir / str(regime_classifier_file)) if regime_classifier_file else None
@@ -385,6 +419,7 @@ def _load_models(model_dir: Path) -> Tuple[Dict, Dict[str, object]]:
         models["long_deep"] = DeepShortModel.load(str(long_deep))
         models["long_tcn"] = DeepTemporalCNNModel.load(str(long_tcn)) if long_tcn is not None else None
         models["long_calibrator"] = _load_calibrator(model_dir, model_files.get("long_calibrator"))
+        models["long_stacker"] = _load_joblib_artifact(model_dir / str(long_stacker_file)) if long_stacker_file else None
 
     regime_router_cfg = config.get("regime_router", {}) if isinstance(config.get("regime_router"), dict) else {}
     regimes_cfg = regime_router_cfg.get("regimes", {}) if isinstance(regime_router_cfg.get("regimes"), dict) else {}
@@ -402,6 +437,8 @@ def _load_models(model_dir: Path) -> Tuple[Dict, Dict[str, object]]:
         long_tree_name = files.get("long_tree")
         long_deep_name = files.get("long_deep")
         long_tcn_name = files.get("long_tcn")
+        short_stacker_name = files.get("short_stacker")
+        long_stacker_name = files.get("long_stacker")
         if not short_ml_name or not short_deep_name or not long_ml_name or not long_deep_name:
             continue
 
@@ -423,11 +460,17 @@ def _load_models(model_dir: Path) -> Tuple[Dict, Dict[str, object]]:
                 "short_deep": DeepShortModel.load(str(short_deep_path)),
                 "short_tcn": DeepTemporalCNNModel.load(str(short_tcn_path)) if short_tcn_path is not None and short_tcn_path.exists() else None,
                 "short_calibrator": _load_calibrator(model_dir, files.get("short_calibrator")),
+                "short_stacker": (
+                    _load_joblib_artifact(model_dir / str(short_stacker_name)) if short_stacker_name else None
+                ),
                 "long_ml": MLShortModel.load(str(long_ml_path)),
                 "long_tree": TreeShortModel.load(str(long_tree_path)) if long_tree_path is not None and long_tree_path.exists() else None,
                 "long_deep": DeepShortModel.load(str(long_deep_path)),
                 "long_tcn": DeepTemporalCNNModel.load(str(long_tcn_path)) if long_tcn_path is not None and long_tcn_path.exists() else None,
                 "long_calibrator": _load_calibrator(model_dir, files.get("long_calibrator")),
+                "long_stacker": (
+                    _load_joblib_artifact(model_dir / str(long_stacker_name)) if long_stacker_name else None
+                ),
                 "short_cfg": rcfg.get("short", {}) if isinstance(rcfg.get("short"), dict) else {},
                 "long_cfg": rcfg.get("long", {}) if isinstance(rcfg.get("long"), dict) else {},
             }
@@ -447,6 +490,33 @@ def _direction_weights(config: Dict, direction: str) -> Tuple[float, float]:
     return float(config.get("ensemble_dl_weight", 0.5)), float(config.get("ensemble_ml_weight", 0.5))
 
 
+def _stacker_feature_row(
+    *,
+    p_ml: float,
+    p_dl: float,
+    p_base: float,
+    p_ml_lr: float,
+    p_ml_tree: float,
+    p_dl_lstm: float,
+    p_dl_tcn: float,
+    feature_cols: List[str],
+) -> np.ndarray:
+    vals = {
+        "p_ml": float(p_ml),
+        "p_dl": float(p_dl),
+        "p_base": float(p_base),
+        "p_ml_lr": float(p_ml_lr),
+        "p_ml_tree": float(p_ml_tree),
+        "p_dl_lstm": float(p_dl_lstm),
+        "p_dl_tcn": float(p_dl_tcn),
+        "gap_ml_tree": float(abs(p_ml_lr - p_ml_tree)),
+        "gap_dl_tcn": float(abs(p_dl_lstm - p_dl_tcn)),
+        "gap_base_ml": float(abs(p_base - p_ml)),
+        "gap_base_dl": float(abs(p_base - p_dl)),
+    }
+    return np.asarray([[float(vals.get(c, 0.0)) for c in feature_cols]], dtype=float)
+
+
 def _predict_direction_last(
     *,
     x: np.ndarray,
@@ -460,6 +530,8 @@ def _predict_direction_last(
     w_dl: float,
     w_ml: float,
     calibrator,
+    stacker_model,
+    stacker_feature_cols: List[str],
     mc_samples: int,
 ) -> Dict[str, float]:
     p_ml_lr_all = ml_model.predict_proba(x)
@@ -501,7 +573,30 @@ def _predict_direction_last(
     p_dl_tcn = float(dl_tcn_by_row.get(last_row, p_dl_lstm))
     p_dl = 0.5 * (p_dl_lstm + p_dl_tcn) if tcn_model is not None else p_dl_lstm
     p_raw = float(w_dl * p_dl + w_ml * p_ml)
-    p_cal = float(_apply_calibrator(calibrator, np.asarray([p_raw], dtype=float))[0])
+    p_base = float(_apply_calibrator(calibrator, np.asarray([p_raw], dtype=float))[0])
+
+    p_final = p_base
+    stacker_used = False
+    if stacker_model is not None and stacker_feature_cols:
+        try:
+            x_stacker = _stacker_feature_row(
+                p_ml=p_ml,
+                p_dl=p_dl,
+                p_base=p_base,
+                p_ml_lr=p_ml_lr,
+                p_ml_tree=p_ml_tree,
+                p_dl_lstm=p_dl_lstm,
+                p_dl_tcn=p_dl_tcn,
+                feature_cols=stacker_feature_cols,
+            )
+            if np.isfinite(x_stacker).all():
+                proba = stacker_model.predict_proba(x_stacker)
+                if np.ndim(proba) == 2 and np.shape(proba)[1] >= 2:
+                    p_final = float(np.clip(proba[0, 1], 0.0, 1.0))
+                    stacker_used = True
+        except Exception:
+            p_final = p_base
+            stacker_used = False
 
     return {
         "p_ml": p_ml,
@@ -511,7 +606,9 @@ def _predict_direction_last(
         "p_dl_lstm": p_dl_lstm,
         "p_dl_tcn": p_dl_tcn,
         "p_raw": p_raw,
-        "p_cal": p_cal,
+        "p_base": p_base,
+        "p_final": p_final,
+        "stacker_used": float(1.0 if stacker_used else 0.0),
         "mc_std": mc_std,
     }
 
@@ -543,6 +640,9 @@ def _predict_latest_probabilities(
 
     regime_bundle = None
     regime_models = models.get("regime_models", {})
+    stacker_feature_cols = models.get("stacker_feature_cols", STACKER_FEATURE_COLS_DEFAULT)
+    if not isinstance(stacker_feature_cols, list) or not stacker_feature_cols:
+        stacker_feature_cols = list(STACKER_FEATURE_COLS_DEFAULT)
     if isinstance(regime_models, dict) and active_regime:
         regime_bundle = regime_models.get(active_regime)
 
@@ -552,11 +652,13 @@ def _predict_latest_probabilities(
         short_deep_model = regime_bundle["short_deep"]
         short_tcn_model = regime_bundle.get("short_tcn")
         short_calibrator = regime_bundle.get("short_calibrator")
+        short_stacker_model = regime_bundle.get("short_stacker")
         long_ml_model = regime_bundle["long_ml"]
         long_tree_model = regime_bundle.get("long_tree")
         long_deep_model = regime_bundle["long_deep"]
         long_tcn_model = regime_bundle.get("long_tcn")
         long_calibrator = regime_bundle.get("long_calibrator")
+        long_stacker_model = regime_bundle.get("long_stacker")
         short_cfg = regime_bundle.get("short_cfg", {})
         long_cfg = regime_bundle.get("long_cfg", {})
         if isinstance(short_cfg, dict) and "ensemble_dl_weight" in short_cfg and "ensemble_ml_weight" in short_cfg:
@@ -574,11 +676,13 @@ def _predict_latest_probabilities(
         short_deep_model = models["short_deep"]
         short_tcn_model = models.get("short_tcn")
         short_calibrator = models.get("short_calibrator")
+        short_stacker_model = models.get("short_stacker")
         long_ml_model = models.get("long_ml")
         long_tree_model = models.get("long_tree")
         long_deep_model = models.get("long_deep")
         long_tcn_model = models.get("long_tcn")
         long_calibrator = models.get("long_calibrator")
+        long_stacker_model = models.get("long_stacker")
         short_w_dl, short_w_ml = _direction_weights(config, "short")
         long_w_dl, long_w_ml = _direction_weights(config, "long")
         model_regime_used = "base"
@@ -595,6 +699,8 @@ def _predict_latest_probabilities(
         w_dl=short_w_dl,
         w_ml=short_w_ml,
         calibrator=short_calibrator,
+        stacker_model=short_stacker_model,
+        stacker_feature_cols=[str(c) for c in stacker_feature_cols],
         mc_samples=mc_samples,
     )
 
@@ -612,6 +718,8 @@ def _predict_latest_probabilities(
             w_dl=long_w_dl,
             w_ml=long_w_ml,
             calibrator=long_calibrator,
+            stacker_model=long_stacker_model,
+            stacker_feature_cols=[str(c) for c in stacker_feature_cols],
             mc_samples=mc_samples,
         )
     else:
@@ -623,7 +731,9 @@ def _predict_latest_probabilities(
             "p_dl_lstm": float(np.clip(1.0 - s["p_dl_lstm"], 0.0, 1.0)),
             "p_dl_tcn": float(np.clip(1.0 - s["p_dl_tcn"], 0.0, 1.0)),
             "p_raw": float(np.clip(1.0 - s["p_raw"], 0.0, 1.0)),
-            "p_cal": float(np.clip(1.0 - s["p_cal"], 0.0, 1.0)),
+            "p_base": float(np.clip(1.0 - s["p_base"], 0.0, 1.0)),
+            "p_final": float(np.clip(1.0 - s["p_final"], 0.0, 1.0)),
+            "stacker_used": 0.0,
             "mc_std": float(s["mc_std"]),
         }
         long_available = False
@@ -631,8 +741,12 @@ def _predict_latest_probabilities(
     return {
         "timestamp": str(work.loc[last_row, "timestamp"]),
         "close": float(work.loc[last_row, "close"]),
-        "p_short": float(np.clip(s["p_cal"], 0.0, 1.0)),
-        "p_long": float(np.clip(l["p_cal"], 0.0, 1.0)),
+        "p_short": float(np.clip(s["p_final"], 0.0, 1.0)),
+        "p_long": float(np.clip(l["p_final"], 0.0, 1.0)),
+        "p_short_base": float(np.clip(s["p_base"], 0.0, 1.0)),
+        "p_long_base": float(np.clip(l["p_base"], 0.0, 1.0)),
+        "p_short_stacker_used": bool(s.get("stacker_used", 0.0) >= 0.5),
+        "p_long_stacker_used": bool(l.get("stacker_used", 0.0) >= 0.5),
         "p_short_ml": float(np.clip(s["p_ml"], 0.0, 1.0)),
         "p_short_dl": float(np.clip(s["p_dl"], 0.0, 1.0)),
         "p_short_ml_lr": float(np.clip(s["p_ml_lr"], 0.0, 1.0)),
@@ -775,6 +889,45 @@ def _adjust_thresholds_by_regime(short_thr: float, long_thr: float, regime: str)
     else:
         risk_mult = 0.9
     return short_thr, long_thr, risk_mult
+
+
+def _safe_optional_float(value) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        out = float(value)
+    except Exception:
+        return None
+    if not np.isfinite(out):
+        return None
+    return out
+
+
+def _resolve_conformal_config(config: Dict, selected_regime_cfg: Dict) -> Tuple[bool, float, float, float]:
+    base_cfg = config.get("conformal", {}) if isinstance(config.get("conformal"), dict) else {}
+    enabled = bool(base_cfg.get("enabled", False))
+    alpha = _safe_optional_float(base_cfg.get("alpha"))
+    if alpha is None:
+        alpha = 0.10
+    short_q = _safe_optional_float(base_cfg.get("short_quantile"))
+    long_q = _safe_optional_float(base_cfg.get("long_quantile"))
+
+    if isinstance(selected_regime_cfg, dict):
+        regime_conformal = selected_regime_cfg.get("conformal", {})
+        if isinstance(regime_conformal, dict):
+            rq_short = _safe_optional_float(regime_conformal.get("short_quantile"))
+            rq_long = _safe_optional_float(regime_conformal.get("long_quantile"))
+            if rq_short is not None:
+                short_q = rq_short
+            if rq_long is not None:
+                long_q = rq_long
+
+    if short_q is None:
+        short_q = 0.0
+    if long_q is None:
+        long_q = 0.0
+    enabled = bool(enabled and (short_q > 0.0 or long_q > 0.0))
+    return enabled, float(alpha), float(short_q), float(long_q)
 
 
 def _threshold_confidence(prob: float, threshold: float) -> float:
@@ -1079,6 +1232,17 @@ def build_advice(args: argparse.Namespace) -> AdviceResult:
 
     p_short = float(latest["p_short"])
     p_long = float(latest["p_long"])
+    conformal_enabled, conformal_alpha, conformal_q_short, conformal_q_long = _resolve_conformal_config(
+        config=config,
+        selected_regime_cfg=selected_regime_cfg,
+    )
+    if bool(getattr(args, "disable_conformal_gate", False)):
+        conformal_enabled = False
+
+    conformal_short_lower = float(np.clip(p_short - conformal_q_short, 0.0, 1.0))
+    conformal_short_upper = float(np.clip(p_short + conformal_q_short, 0.0, 1.0))
+    conformal_long_lower = float(np.clip(p_long - conformal_q_long, 0.0, 1.0))
+    conformal_long_upper = float(np.clip(p_long + conformal_q_long, 0.0, 1.0))
 
     micro = _load_microstructure_snapshot(
         args.market,
@@ -1215,6 +1379,20 @@ def build_advice(args: argparse.Namespace) -> AdviceResult:
         min_net_edge=effective_min_edge,
         edge_scale_at=edge_scale_at,
     )
+
+    conformal_blocked = False
+    if action == "short" and conformal_enabled and conformal_short_lower < short_threshold:
+        action = "hold"
+        confidence = 0.0
+        exp_net_selected = 0.0
+        conformal_blocked = True
+        reason = "trade blocked by conformal uncertainty gate (short lower bound below threshold)"
+    elif action == "long" and conformal_enabled and conformal_long_lower < long_threshold:
+        action = "hold"
+        confidence = 0.0
+        exp_net_selected = 0.0
+        conformal_blocked = True
+        reason = "trade blocked by conformal uncertainty gate (long lower bound below threshold)"
 
     exp_net_short_q10 = exp_gross_short_q10 - round_trip_cost - short_borrow_cost
     exp_net_long_q10 = exp_gross_long_q10 - round_trip_cost
@@ -1459,6 +1637,15 @@ def build_advice(args: argparse.Namespace) -> AdviceResult:
         probability_gap=float(prob_gap),
         uncertainty_score=float(uncertainty_score),
         uncertainty_blocked=bool(uncertainty_blocked),
+        conformal_enabled=bool(conformal_enabled),
+        conformal_blocked=bool(conformal_blocked),
+        conformal_alpha=float(conformal_alpha),
+        conformal_quantile_short=float(conformal_q_short),
+        conformal_quantile_long=float(conformal_q_long),
+        conformal_short_lower=float(conformal_short_lower),
+        conformal_short_upper=float(conformal_short_upper),
+        conformal_long_lower=float(conformal_long_lower),
+        conformal_long_upper=float(conformal_long_upper),
         tail_risk_blocked=bool(tail_risk_blocked),
         max_uncertainty=max_uncertainty,
         min_direction_separation=min_direction_separation,
@@ -1525,6 +1712,9 @@ def main() -> None:
     print(f"decision_reason: {advice.decision_reason}")
     print(f"confidence: {advice.confidence:.4f}")
     print(f"uncertainty_score: {advice.uncertainty_score:.4f}")
+    print(f"conformal_short_range: [{advice.conformal_short_lower:.4f}, {advice.conformal_short_upper:.4f}]")
+    print(f"conformal_long_range: [{advice.conformal_long_lower:.4f}, {advice.conformal_long_upper:.4f}]")
+    print(f"conformal_blocked: {advice.conformal_blocked}")
     print(f"meta_trade_probability: {advice.meta_trade_probability:.4f}")
     print(f"drift_score: {advice.drift_score:.4f}")
     print(f"event_risk_score: {advice.event_risk_score:.4f}")

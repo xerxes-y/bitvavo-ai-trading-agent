@@ -21,6 +21,21 @@ except Exception:  # pragma: no cover - fallback if unavailable
     joblib = None
 
 
+STACKER_FEATURE_COLS_DEFAULT = [
+    "p_ml",
+    "p_dl",
+    "p_base",
+    "p_ml_lr",
+    "p_ml_tree",
+    "p_dl_lstm",
+    "p_dl_tcn",
+    "gap_ml_tree",
+    "gap_dl_tcn",
+    "gap_base_ml",
+    "gap_base_dl",
+]
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Predict latest short/long probabilities")
 
@@ -71,6 +86,33 @@ def _direction_weights(config: dict, direction: str) -> tuple[float, float]:
     return float(config.get("ensemble_dl_weight", 0.5)), float(config.get("ensemble_ml_weight", 0.5))
 
 
+def _stacker_feature_row(
+    *,
+    p_ml: float,
+    p_dl: float,
+    p_base: float,
+    p_ml_lr: float,
+    p_ml_tree: float,
+    p_dl_lstm: float,
+    p_dl_tcn: float,
+    feature_cols: list[str],
+) -> np.ndarray:
+    vals = {
+        "p_ml": float(p_ml),
+        "p_dl": float(p_dl),
+        "p_base": float(p_base),
+        "p_ml_lr": float(p_ml_lr),
+        "p_ml_tree": float(p_ml_tree),
+        "p_dl_lstm": float(p_dl_lstm),
+        "p_dl_tcn": float(p_dl_tcn),
+        "gap_ml_tree": float(abs(p_ml_lr - p_ml_tree)),
+        "gap_dl_tcn": float(abs(p_dl_lstm - p_dl_tcn)),
+        "gap_base_ml": float(abs(p_base - p_ml)),
+        "gap_base_dl": float(abs(p_base - p_dl)),
+    }
+    return np.asarray([[float(vals.get(c, 0.0)) for c in feature_cols]], dtype=float)
+
+
 def _predict_direction(
     x: np.ndarray,
     seq_x: np.ndarray,
@@ -82,6 +124,8 @@ def _predict_direction(
     w_dl: float,
     w_ml: float,
     calibrator,
+    stacker_model,
+    stacker_feature_cols: list[str],
     mc_samples: int,
 ) -> dict:
     p_ml_lr_all = ml_model.predict_proba(x)
@@ -121,7 +165,29 @@ def _predict_direction(
         p_dl_tcn = float(tcn_by_row.get(row_idx, p_dl_lstm))
         p_dl = 0.5 * (p_dl_lstm + p_dl_tcn) if tcn_model is not None else p_dl_lstm
         p_raw = float(w_dl * p_dl + w_ml * p_ml)
-        p_cal = float(_apply_calibrator(calibrator, np.asarray([p_raw], dtype=float))[0])
+        p_base = float(_apply_calibrator(calibrator, np.asarray([p_raw], dtype=float))[0])
+        p_final = p_base
+        stacker_used = 0
+        if stacker_model is not None and stacker_feature_cols:
+            try:
+                x_stacker = _stacker_feature_row(
+                    p_ml=p_ml,
+                    p_dl=p_dl,
+                    p_base=p_base,
+                    p_ml_lr=float(p_ml_lr_all[row_idx]),
+                    p_ml_tree=float(p_ml_tree_all[row_idx]),
+                    p_dl_lstm=p_dl_lstm,
+                    p_dl_tcn=p_dl_tcn,
+                    feature_cols=stacker_feature_cols,
+                )
+                if np.isfinite(x_stacker).all():
+                    proba = stacker_model.predict_proba(x_stacker)
+                    if np.ndim(proba) == 2 and np.shape(proba)[1] >= 2:
+                        p_final = float(np.clip(proba[0, 1], 0.0, 1.0))
+                        stacker_used = 1
+            except Exception:
+                p_final = p_base
+                stacker_used = 0
         if mc_samples > 0:
             mc_std = float(dl_mc_std_by_row.get(row_idx, 0.0))
             if tcn_model is not None:
@@ -134,7 +200,9 @@ def _predict_direction(
                 "p_ml": p_ml,
                 "p_dl": p_dl,
                 "p_raw": p_raw,
-                "p_cal": p_cal,
+                "p_base": p_base,
+                "p": p_final,
+                "stacker_used": int(stacker_used),
                 "dl_mc_std": float(mc_std),
             }
         )
@@ -154,6 +222,10 @@ def main() -> None:
         config = json.load(f)
 
     model_files = config.get("model_files", {})
+    stacker_cfg = config.get("stacker", {}) if isinstance(config.get("stacker"), dict) else {}
+    stacker_feature_cols = stacker_cfg.get("feature_cols", STACKER_FEATURE_COLS_DEFAULT)
+    if not isinstance(stacker_feature_cols, list) or not stacker_feature_cols:
+        stacker_feature_cols = list(STACKER_FEATURE_COLS_DEFAULT)
 
     short_ml_path = model_dir / (model_files.get("short_ml") or "ml_model.joblib")
     short_tree_name = model_files.get("short_tree")
@@ -161,6 +233,8 @@ def main() -> None:
     short_dl_path = model_dir / (model_files.get("short_deep") or "deep_model.pt")
     short_tcn_name = model_files.get("short_tcn")
     short_tcn_path = model_dir / str(short_tcn_name) if short_tcn_name else None
+    short_stacker_name = model_files.get("short_stacker")
+    short_stacker_path = model_dir / str(short_stacker_name) if short_stacker_name else None
     if not short_ml_path.exists() or not short_dl_path.exists():
         short_ml_path = model_dir / "ml_model.joblib"
         short_dl_path = model_dir / "deep_model.pt"
@@ -174,10 +248,18 @@ def main() -> None:
     long_dl_path = model_dir / (model_files.get("long_deep") or "long_deep_model.pt")
     long_tcn_name = model_files.get("long_tcn")
     long_tcn_path = model_dir / str(long_tcn_name) if long_tcn_name else None
+    long_stacker_name = model_files.get("long_stacker")
+    long_stacker_path = model_dir / str(long_stacker_name) if long_stacker_name else None
     long_available = long_ml_path.exists() and long_dl_path.exists()
 
     short_calibrator = _load_calibrator(model_dir, model_files.get("short_calibrator"))
     long_calibrator = _load_calibrator(model_dir, model_files.get("long_calibrator"))
+    short_stacker = (
+        joblib.load(short_stacker_path) if joblib is not None and short_stacker_path is not None and short_stacker_path.exists() else None
+    )
+    long_stacker = (
+        joblib.load(long_stacker_path) if joblib is not None and long_stacker_path is not None and long_stacker_path.exists() else None
+    )
 
     feature_cols = config["feature_cols"]
     seq_len = int(config["seq_len"])
@@ -249,6 +331,8 @@ def main() -> None:
         w_dl=short_w_dl,
         w_ml=short_w_ml,
         calibrator=short_calibrator,
+        stacker_model=short_stacker,
+        stacker_feature_cols=[str(c) for c in stacker_feature_cols],
         mc_samples=args.mc_samples,
     )
 
@@ -273,6 +357,8 @@ def main() -> None:
             w_dl=long_w_dl,
             w_ml=long_w_ml,
             calibrator=long_calibrator,
+            stacker_model=long_stacker,
+            stacker_feature_cols=[str(c) for c in stacker_feature_cols],
             mc_samples=args.mc_samples,
         )
     else:
@@ -285,13 +371,18 @@ def main() -> None:
         s = short_pred[row_idx]
         if row_idx in long_pred:
             l = long_pred[row_idx]
-            p_long = float(l["p_cal"])
+            p_long = float(l["p"])
+            p_long_base = float(l["p_base"])
             long_std = float(l["dl_mc_std"])
+            long_stacker_used = int(l.get("stacker_used", 0))
         else:
-            p_long = float(np.clip(1.0 - s["p_cal"], 0.0, 1.0))
+            p_long = float(np.clip(1.0 - s["p"], 0.0, 1.0))
+            p_long_base = float(np.clip(1.0 - s["p_base"], 0.0, 1.0))
             long_std = float(s["dl_mc_std"])
+            long_stacker_used = 0
 
-        p_short = float(s["p_cal"])
+        p_short = float(s["p"])
+        p_short_base = float(s["p_base"])
 
         short_signal = int(p_short >= short_threshold)
         long_signal = int(p_long >= long_threshold)
@@ -312,6 +403,8 @@ def main() -> None:
                 "close": float(work.loc[row_idx, "close"]),
                 "p_short": p_short,
                 "p_long": p_long,
+                "p_short_base": p_short_base,
+                "p_long_base": p_long_base,
                 "short_threshold": short_threshold,
                 "long_threshold": long_threshold,
                 "short_signal": short_signal,
@@ -319,6 +412,8 @@ def main() -> None:
                 "action": action,
                 "short_dl_mc_std": float(s["dl_mc_std"]),
                 "long_dl_mc_std": long_std,
+                "short_stacker_used": int(s.get("stacker_used", 0)),
+                "long_stacker_used": int(long_stacker_used),
             }
         )
 
@@ -339,10 +434,14 @@ def main() -> None:
     print(f"close: {last['close']:.4f}")
     print(f"p_short: {last['p_short']:.4f}")
     print(f"p_long: {last['p_long']:.4f}")
+    print(f"p_short_base: {last['p_short_base']:.4f}")
+    print(f"p_long_base: {last['p_long_base']:.4f}")
     print(f"short_threshold: {last['short_threshold']:.4f}")
     print(f"long_threshold: {last['long_threshold']:.4f}")
     print(f"aux_timeframes_used: {aux_used if aux_used else 'none'}")
     print(f"action: {last['action']}")
+    print(f"short_stacker_used: {int(last['short_stacker_used'])}")
+    print(f"long_stacker_used: {int(last['long_stacker_used'])}")
     if args.mc_samples > 0:
         print(f"short_dl_mc_std: {last['short_dl_mc_std']:.6f}")
         print(f"long_dl_mc_std: {last['long_dl_mc_std']:.6f}")
